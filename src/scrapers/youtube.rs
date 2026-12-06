@@ -112,6 +112,18 @@ impl YouTubeScraper {
         ]
     }
 
+    /// Pure: queries with the release year tried first. Generic show names
+    /// get personalized into junk by YouTube ("Ironheart" -> cover songs);
+    /// "Ironheart 2025 theme song" finds the real opening.
+    #[must_use]
+    pub fn search_queries_for(show_name: &str, year: Option<&str>) -> Vec<String> {
+        let mut queries = Self::generate_search_queries(show_name);
+        if let Some(year) = year {
+            queries.insert(0, format!("{show_name} {year} theme song"));
+        }
+        queries
+    }
+
     /// Check if video duration is acceptable (≤ 600 seconds)
     #[must_use]
     pub fn is_duration_acceptable(duration_secs: f64) -> bool {
@@ -175,9 +187,27 @@ impl YouTubeScraper {
 #[async_trait]
 impl ThemeScraper for YouTubeScraper {
     async fn find_theme(&self, show_name: &str) -> Result<Vec<ThemeSource>> {
+        self.hunt(show_name, None).await
+    }
+
+    async fn find_theme_with_year(
+        &self,
+        show_name: &str,
+        year: Option<&str>,
+    ) -> Result<Vec<ThemeSource>> {
+        self.hunt(show_name, year).await
+    }
+
+    fn source_name(&self) -> &'static str {
+        "YouTube"
+    }
+}
+
+impl YouTubeScraper {
+    async fn hunt(&self, show_name: &str, year: Option<&str>) -> Result<Vec<ThemeSource>> {
         tracing::info!("[YouTube] Starting search for: {}", show_name);
 
-        let queries = Self::generate_search_queries(show_name);
+        let queries = Self::search_queries_for(show_name, year);
         tracing::info!("[YouTube] Generated {} search queries", queries.len());
 
         // Collect every acceptable candidate (ADR-0001): the fetcher tries them
@@ -237,10 +267,10 @@ impl ThemeScraper for YouTubeScraper {
                 sources.push(ThemeSource::YouTube { video_id });
             }
 
-            // First query with a usable hit wins: results-page scrapes are
-            // the expensive part (~15-30 s each), and variant queries mostly
-            // re-surface the same video. The ladder is for misses.
-            if !sources.is_empty() {
+            // Two distinct candidates balance latency against personalization
+            // noise: cookie-driven search can bury the real theme under a
+            // similarly-named video, so one more query is worth ~25 s.
+            if sources.len() >= 2 {
                 break;
             }
         }
@@ -250,10 +280,6 @@ impl ThemeScraper for YouTubeScraper {
         }
 
         Ok(sources)
-    }
-
-    fn source_name(&self) -> &'static str {
-        "YouTube"
     }
 }
 
@@ -281,6 +307,16 @@ mod tests {
     fn search_args_omit_cookies_when_unset() {
         let args = ytdlp_search_args("q", None);
         assert!(!args.iter().any(|a| a.contains("cookies")));
+    }
+
+    #[test]
+    fn year_query_leads_the_ladder_when_known() {
+        let queries = YouTubeScraper::search_queries_for("Ironheart", Some("2025"));
+        assert_eq!(queries[0], "Ironheart 2025 theme song");
+        assert_eq!(
+            YouTubeScraper::search_queries_for("Ironheart", None),
+            YouTubeScraper::generate_search_queries("Ironheart")
+        );
     }
 
     #[test]

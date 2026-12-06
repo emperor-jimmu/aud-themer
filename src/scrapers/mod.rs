@@ -35,6 +35,16 @@ pub trait ThemeScraper: Send + Sync {
     /// Either outcome just moves the waterfall to the next source.
     async fn find_theme(&self, show_name: &str) -> anyhow::Result<Vec<ThemeSource>>;
 
+    /// Same, with the folder's release year (from a trailing "(2025)") for
+    /// sources where bare show names are ambiguous. Default ignores it.
+    async fn find_theme_with_year(
+        &self,
+        show_name: &str,
+        _year: Option<&str>,
+    ) -> anyhow::Result<Vec<ThemeSource>> {
+        self.find_theme(show_name).await
+    }
+
     /// Returns the human-readable name of this scraper source
     fn source_name(&self) -> &'static str;
 }

@@ -120,6 +120,19 @@ pub fn validate_output_path(path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Pure: the release year from a trailing "(YYYY)" tag (optionally followed
+/// by a "{tvdb-...}" id), for disambiguating generic show names at sources
+/// that benefit (YouTube).
+#[must_use]
+pub fn extract_year_tag(name: &str) -> Option<String> {
+    static YEAR_TAG_REGEX: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"\(((?:19|20)\d{2})\)(?:\s*\{[^}]*\})?\s*$").expect("valid year tag regex")
+    });
+    YEAR_TAG_REGEX
+        .captures(name)
+        .map(|caps| caps[1].to_string())
+}
+
 /// Strip trailing year and id-tag suffixes from a show name
 /// (e.g., "The Simpsons (1989)" -> "The Simpsons",
 /// "91 Days (2016) {tvdb-309530}" -> "91 Days")
@@ -201,6 +214,22 @@ mod tests {
         assert!(!validate_show_name(""));
         assert!(!validate_show_name(&"a".repeat(201)));
         assert!(!validate_show_name("!!!###$$$%%%^^^&&&***"));
+    }
+
+    #[test]
+    fn test_extract_year_tag() {
+        assert_eq!(
+            extract_year_tag("Ironheart (2025)").as_deref(),
+            Some("2025")
+        );
+        assert_eq!(
+            extract_year_tag("91 Days (2016) {tvdb-309530}").as_deref(),
+            Some("2016")
+        );
+        assert_eq!(extract_year_tag("The Simpsons"), None);
+        // A year mid-name is part of the title, not a tag.
+        assert_eq!(extract_year_tag("2012 (2009) Movie"), None);
+        assert_eq!(extract_year_tag("Show (1899)"), None);
     }
 
     #[test]

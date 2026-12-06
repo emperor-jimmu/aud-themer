@@ -2,7 +2,9 @@ use crate::config::Config;
 use crate::fetcher::{ThemeFetcher, ThemePipeline};
 use crate::rate_limiter::RateLimiter;
 use crate::scrapers::ThemeScraper;
-use crate::utils::{get_file_size_formatted, strip_year_from_show_name, validate_show_name};
+use crate::utils::{
+    extract_year_tag, get_file_size_formatted, strip_year_from_show_name, validate_show_name,
+};
 use anyhow::Result;
 use colored::Colorize;
 use std::fs;
@@ -44,6 +46,9 @@ pub struct ShowFolder {
     /// The canonical search name: year stripped and search-unsafe characters
     /// removed (ADR-0001 — scrapers never sanitize themselves)
     pub search_name: String,
+    /// Release year from a trailing "(2025)" tag, for disambiguating generic
+    /// show names where sources support it
+    pub year: Option<String>,
 }
 
 impl ShowFolder {
@@ -211,12 +216,19 @@ impl Orchestrator {
             }
 
             let search_name = strip_year_from_show_name(&name);
-            tracing::debug!("Found show folder: {} (search: {})", name, search_name);
+            let year = extract_year_tag(&name);
+            tracing::debug!(
+                "Found show folder: {} (search: {}, year: {:?})",
+                name,
+                search_name,
+                year
+            );
 
             show_folders.push(ShowFolder {
                 path,
                 name,
                 search_name,
+                year,
             });
         }
 
@@ -297,7 +309,10 @@ impl Orchestrator {
                 self.rate_limiter.wait_if_needed(source_name).await;
             }
 
-            match scraper.find_theme(&show_folder.search_name).await {
+            match scraper
+                .find_theme_with_year(&show_folder.search_name, show_folder.year.as_deref())
+                .await
+            {
                 Ok(sources) if sources.is_empty() => {
                     tracing::info!("Not found at {}", source_name);
                     println!("  {} Not found at {}", "✗".red(), source_name);

@@ -219,35 +219,51 @@ impl ThemePipeline {
             anyhow::bail!("yt-dlp download failed: {stderr}");
         }
 
-        // Depending on the source format yt-dlp leaves .mp3 or .webm at the stem.
-        let mp3_path = temp_path.with_extension("mp3");
-        let webm_path = temp_path.with_extension("webm");
-        let produced = if mp3_path.exists() {
-            mp3_path
-        } else if webm_path.exists() {
-            webm_path
-        } else {
+        // yt-dlp appends the real extension to the literal --output name, so
+        // `-x --audio-format mp3` on theme.ytmp3 lands theme.ytmp3.mp3 - not
+        // theme.mp3. Check that first; also the with_extension forms in case
+        // a build treats .ytmp3 as the extension.
+        let candidates = [
+            temp_path.with_extension("ytmp3.mp3"),
+            temp_path.with_extension("mp3"),
+            temp_path.with_extension("ytmp3.webm"),
+            temp_path.with_extension("webm"),
+        ];
+        let produced = candidates.iter().find(|path| path.exists());
+        let Some(produced) = produced else {
             // Some yt-dlp builds exit 0 with no output when the challenge
-            // solver failed; classify the same way as a failed exit.
+            // solver failed or the video is blocked; keep the stderr tail.
             let stderr = String::from_utf8_lossy(&result.stderr);
+            remove_ytdlp_stems(&temp_path).await;
             if has_challenge_solver_failure(&stderr) {
                 return Err(ChallengeSolverUnavailable.into());
             }
-            anyhow::bail!("yt-dlp produced no audio file");
+            anyhow::bail!("yt-dlp produced no audio file: {stderr}");
         };
 
-        if produced.extension().is_some_and(|ext| ext == "webm") {
-            let converted = convert_audio(&produced, output_path, Config::AUDIO_BITRATE)
+        if !produced
+            .extension()
+            .is_some_and(|ext| ext == "mp3" || ext == "webm")
+        {
+            remove_ytdlp_stems(&temp_path).await;
+            let stderr = String::from_utf8_lossy(&result.stderr);
+            anyhow::bail!("yt-dlp produced no audio file: {stderr}");
+        }
+
+        let produced = produced.clone();
+        let delivered = if produced.extension().is_some_and(|ext| ext == "webm") {
+            convert_audio(&produced, output_path, Config::AUDIO_BITRATE)
                 .await
-                .context("Failed to convert webm to MP3");
-            remove_silently(&produced).await;
-            converted?;
+                .context("Failed to convert webm to MP3")
         } else {
             fs::rename(&produced, output_path)
                 .await
-                .context("Failed to place theme file")?;
-        }
+                .context("Failed to place theme file")
+        };
 
+        // Side artifacts (subtitles, leftovers) never belong in the library.
+        remove_ytdlp_stems(&temp_path).await;
+        delivered?;
         let size = fs::metadata(output_path)
             .await
             .map(|metadata| metadata.len())
@@ -280,10 +296,25 @@ pub fn ytdlp_download_args(
     args
 }
 
-/// Remove every stem-extension yt-dlp may have left behind.
+/// Remove every artifact yt-dlp may have left at the stem: the intermediate
+/// file, compound-extension results (theme.ytmp3.mp3), and side files like
+/// auto-subtitles (theme.ytmp3.en.srt) that must not linger in the library.
 async fn remove_ytdlp_stems(stem: &Path) {
-    for ext in ["ytmp3", "mp3", "webm"] {
+    // Only the intermediate stem family: theme.mp3 is the finished library
+    // file (stem.with_extension("mp3") would clobber it).
+    for ext in ["ytmp3", "ytmp3.mp3", "ytmp3.webm"] {
         remove_silently(&stem.with_extension(ext)).await;
+    }
+    if let Some(dir) = stem.parent()
+        && let Ok(mut entries) = fs::read_dir(dir).await
+    {
+        while let Ok(Some(entry)) = entries.next_entry().await {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if name.starts_with("theme.ytmp3.") {
+                remove_silently(&entry.path()).await;
+            }
+        }
     }
 }
 
@@ -388,6 +419,26 @@ mod tests {
     fn download_args_omit_cookies_when_unset() {
         let args = ytdlp_download_args("https://youtu.be/x", "out", None);
         assert!(!args.iter().any(|a| a.contains("cookies")));
+    }
+
+    #[tokio::test]
+    async fn sweep_removes_compound_and_side_artifacts() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let stem = dir.path().join("theme.ytmp3");
+        for leftover in ["theme.ytmp3.mp3", "theme.ytmp3.webm", "theme.ytmp3.en.srt"] {
+            std::fs::write(dir.path().join(leftover), b"x").unwrap();
+        }
+        std::fs::write(dir.path().join("theme.mp3"), b"keep").unwrap();
+
+        remove_ytdlp_stems(&stem).await;
+
+        for gone in ["theme.ytmp3.mp3", "theme.ytmp3.webm", "theme.ytmp3.en.srt"] {
+            assert!(!dir.path().join(gone).exists(), "{gone} must be swept");
+        }
+        assert_eq!(
+            std::fs::read(dir.path().join("theme.mp3")).unwrap(),
+            b"keep"
+        );
     }
 
     #[test]
