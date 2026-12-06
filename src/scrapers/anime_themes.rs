@@ -15,6 +15,13 @@ use crate::retry::retry_with_backoff;
 // Content-Type + User-Agent headers (supplied by `api_client`).
 const GRAPHQL_URL: &str = "https://rs.animethemes.moe/graphql";
 
+// AnimeThemes' `titleLike` matches only the full indexed (romaji) title, so an
+// English/localized or differently punctuated folder name misses. AniList
+// searches every title field and returns the canonical spellings, which we
+// retry through `titleLike` as a best-effort fallback.
+const ANILIST_URL: &str = "https://graphql.anilist.co";
+const ANILIST_QUERY: &str = "query($search: String!){ Page(perPage: 3){ media(search: $search, type: ANIME){ title{ romaji english } } } }";
+
 /// GraphQL document for a title search. Relations (`themes`, `entries`) are
 /// plain lists; `videos` is a connection and needs the custom `nodes` wrap.
 /// Audio-only links are requested alongside videos: the fetcher converts to
@@ -113,6 +120,52 @@ struct GqlAudio {
     link: String,
 }
 
+// --- AniList wire types (title-resolution fallback) ---
+
+#[derive(Debug, Deserialize)]
+struct AniListResponse {
+    data: Option<AniListData>,
+}
+
+#[derive(Debug, Deserialize)]
+struct AniListData {
+    #[serde(rename = "Page")]
+    page: Option<AniListPage>,
+}
+
+#[derive(Debug, Deserialize)]
+struct AniListPage {
+    media: Vec<AniListMedia>,
+}
+
+#[derive(Debug, Deserialize)]
+struct AniListMedia {
+    title: AniListTitle,
+}
+
+#[derive(Debug, Deserialize)]
+struct AniListTitle {
+    romaji: Option<String>,
+    english: Option<String>,
+}
+
+/// Candidate titles to retry through AnimeThemes: romaji before english for
+/// each result, deduped. AniList sorts its fuzzy results best-match first.
+fn anilist_candidates(media: &[AniListMedia]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for m in media {
+        for t in [&m.title.romaji, &m.title.english] {
+            if let Some(s) = t.as_deref().map(str::trim).filter(|s| !s.is_empty())
+                && !out.iter().any(|c| c == s)
+            {
+                out.push(s.to_string());
+            }
+        }
+    }
+    out.truncate(6);
+    out
+}
+
 fn into_anime(node: GqlAnime) -> Anime {
     Anime {
         name: node.title.romaji,
@@ -205,9 +258,45 @@ impl AnimeThemesScraper {
     }
 
     async fn search_anime(&self, show_name: &str) -> Result<Option<Anime>> {
-        tracing::info!("[AnimeThemes] GraphQL search for: {}", show_name);
+        let mut nodes = self.fetch_nodes(show_name).await?;
 
-        let body = json!({ "query": SEARCH_QUERY, "variables": { "title": show_name } });
+        // A miss usually means an English/localized or differently punctuated
+        // variant of the title AnimeThemes indexes. Ask AniList (which searches
+        // all title fields) for canonical spellings and retry each in turn.
+        if nodes.is_empty() {
+            for candidate in self.resolve_via_anilist(show_name).await {
+                nodes = self.fetch_nodes(&candidate).await?;
+                if !nodes.is_empty() {
+                    tracing::info!(
+                        "[AnimeThemes] Resolved '{show_name}' via AniList as '{candidate}'"
+                    );
+                    break;
+                }
+            }
+        }
+
+        let anime: Vec<Anime> = nodes.into_iter().map(into_anime).collect();
+        let best_match = Self::select_best_match(&anime, show_name);
+
+        if let Some(anime) = best_match {
+            tracing::info!(
+                "[AnimeThemes] Best match: {} (with {} themes)",
+                anime.name,
+                anime.anime_themes.len()
+            );
+        } else {
+            tracing::info!("[AnimeThemes] No matching anime found for: {}", show_name);
+        }
+
+        Ok(best_match.cloned())
+    }
+
+    /// One AnimeThemes `titleLike` lookup. Returns an empty list on a miss or a
+    /// non-success status, so the caller can treat both as "not found here".
+    async fn fetch_nodes(&self, title: &str) -> Result<Vec<GqlAnime>> {
+        tracing::info!("[AnimeThemes] GraphQL search for: {}", title);
+
+        let body = json!({ "query": SEARCH_QUERY, "variables": { "title": title } });
         let response = retry_with_backoff(
             Config::MAX_RETRY_ATTEMPTS,
             Config::RETRY_BACKOFF_FACTOR,
@@ -226,7 +315,7 @@ impl AnimeThemesScraper {
         let status = response.status();
         if !status.is_success() {
             tracing::warn!("[AnimeThemes] API returned non-success status: {}", status);
-            return Ok(None);
+            return Ok(Vec::new());
         }
 
         let payload: GqlResponse = response
@@ -245,23 +334,53 @@ impl AnimeThemesScraper {
             .and_then(|data| data.connection)
             .map(|connection| connection.nodes)
             .unwrap_or_default();
-
         tracing::info!("[AnimeThemes] Found {} anime results", nodes.len());
+        Ok(nodes)
+    }
 
-        let anime: Vec<Anime> = nodes.into_iter().map(into_anime).collect();
-        let best_match = Self::select_best_match(&anime, show_name);
+    /// Canonical title candidates from an AniList fuzzy search. Best-effort:
+    /// any failure yields an empty list, so resolution never blocks a lookup.
+    async fn resolve_via_anilist(&self, show_name: &str) -> Vec<String> {
+        let body = json!({ "query": ANILIST_QUERY, "variables": { "search": show_name } });
+        let response = retry_with_backoff(
+            Config::MAX_RETRY_ATTEMPTS,
+            Config::RETRY_BACKOFF_FACTOR,
+            1000,
+            || async {
+                self.client
+                    .post(ANILIST_URL)
+                    .json(&body)
+                    .send()
+                    .await
+                    .context("Failed to send request to AniList GraphQL API")
+            },
+        )
+        .await;
 
-        if let Some(anime) = best_match {
-            tracing::info!(
-                "[AnimeThemes] Best match: {} (with {} themes)",
-                anime.name,
-                anime.anime_themes.len()
-            );
-        } else {
-            tracing::info!("[AnimeThemes] No matching anime found for: {}", show_name);
+        match response {
+            Ok(response) if response.status().is_success() => {
+                let Ok(payload) = response.json::<AniListResponse>().await else {
+                    tracing::warn!("[AnimeThemes] AniList response was not valid JSON");
+                    return Vec::new();
+                };
+                payload
+                    .data
+                    .and_then(|data| data.page)
+                    .map(|page| anilist_candidates(&page.media))
+                    .unwrap_or_default()
+            }
+            Ok(response) => {
+                tracing::warn!(
+                    "[AnimeThemes] AniList returned status {}",
+                    response.status()
+                );
+                Vec::new()
+            }
+            Err(error) => {
+                tracing::warn!("[AnimeThemes] AniList lookup failed: {:#}", error);
+                Vec::new()
+            }
         }
-
-        Ok(best_match.cloned())
     }
 }
 
@@ -371,5 +490,40 @@ mod tests {
             .map(|connection| connection.nodes)
             .unwrap_or_default();
         assert!(nodes.is_empty());
+    }
+
+    #[test]
+    fn anilist_candidates_orders_romaji_then_english_and_dedups() {
+        let media = vec![
+            AniListMedia {
+                title: AniListTitle {
+                    romaji: Some("ACCA: 13-ku Kansatsu-ka".into()),
+                    english: Some("ACCA: 13-Territory Inspection Dept.".into()),
+                },
+            },
+            AniListMedia {
+                title: AniListTitle {
+                    romaji: Some("ACCA: 13-ku Kansatsu-ka".into()),
+                    english: None,
+                },
+            },
+        ];
+        assert_eq!(
+            anilist_candidates(&media),
+            vec![
+                "ACCA: 13-ku Kansatsu-ka",
+                "ACCA: 13-Territory Inspection Dept."
+            ]
+        );
+    }
+
+    #[test]
+    fn parses_anilist_payload_into_candidates() {
+        let payload = r#"{"data":{"Page":{"media":[
+            {"title":{"romaji":"Kimi no Na wa.","english":"Your Name."}}
+        ]}}}"#;
+        let response: AniListResponse = serde_json::from_str(payload).unwrap();
+        let candidates = anilist_candidates(&response.data.unwrap().page.unwrap().media);
+        assert_eq!(candidates, vec!["Kimi no Na wa.", "Your Name."]);
     }
 }

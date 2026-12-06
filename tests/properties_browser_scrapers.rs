@@ -6,7 +6,6 @@ use async_trait::async_trait;
 use audio_theme_downloader::browser::{BrowserPages, PageLink, PageSnapshot};
 use audio_theme_downloader::scrapers::ThemeScraper;
 use audio_theme_downloader::scrapers::ThemeSource;
-use audio_theme_downloader::scrapers::khinsider::KhinsiderScraper;
 use audio_theme_downloader::scrapers::tv_tunes::TvTunesScraper;
 use std::sync::{Arc, Mutex};
 
@@ -123,86 +122,4 @@ async fn tv_tunes_result_page_without_download_link_is_not_found() {
     let scraper = TvTunesScraper::new(Arc::new(browser));
 
     assert!(scraper.find_theme("X").await.unwrap().is_empty());
-}
-
-// --- Khinsider three-page flow ---
-
-#[tokio::test]
-async fn khinsider_follows_search_to_theme_track_to_cdn_link() {
-    let browser = Arc::new(UrlMapBrowser {
-        pages: vec![
-            (
-                ".mp3".into(),
-                page(
-                    "track",
-                    vec![
-                        link(
-                            "this",
-                            "https://downloads.khinsider.com/game-soundtracks/album/naruto-ost/02.mp3?theme=dark",
-                        ),
-                        link(
-                            "mp3",
-                            "https://jetta.vgmtreasurechest.com/soundtracks/naruto-ost/tok/02.mp3",
-                        ),
-                        link(
-                            "flac",
-                            "https://jetta.vgmtreasurechest.com/soundtracks/naruto-ost/tok/02.flac",
-                        ),
-                    ],
-                ),
-            ),
-            (
-                "/album/".into(),
-                page(
-                    "album",
-                    vec![
-                        link(
-                            "01. Fugue",
-                            "https://downloads.khinsider.com/game-soundtracks/album/naruto-ost/01.mp3",
-                        ),
-                        link(
-                            "02. Opening Theme",
-                            "https://downloads.khinsider.com/game-soundtracks/album/naruto-ost/02.mp3",
-                        ),
-                    ],
-                ),
-            ),
-            (
-                "/search".into(),
-                page(
-                    "results",
-                    vec![link(
-                        "",
-                        "https://downloads.khinsider.com/game-soundtracks/album/naruto-ost",
-                    )],
-                ),
-            ),
-        ],
-        visited: Mutex::new(Vec::new()),
-    });
-    let scraper = KhinsiderScraper::new(browser.clone());
-
-    let sources = scraper.find_theme("Naruto").await.unwrap();
-    assert_eq!(
-        http_url(&sources).as_deref(),
-        Some("https://jetta.vgmtreasurechest.com/soundtracks/naruto-ost/tok/02.mp3")
-    );
-
-    // Needle order: track URLs contain both ".mp3" and "/album/".
-    let visited = browser.visited.lock().unwrap();
-    assert_eq!(visited.len(), 3);
-    // The theme-named track won over track 01.
-    assert!(visited[2].ends_with("/02.mp3"), "visited: {visited:?}");
-}
-
-#[tokio::test]
-async fn khinsider_no_results_never_opens_an_album_page() {
-    let browser = Arc::new(UrlMapBrowser {
-        pages: vec![("/search".into(), page("empty", Vec::new()))],
-        visited: Mutex::new(Vec::new()),
-    });
-    let scraper = KhinsiderScraper::new(browser.clone());
-
-    assert!(scraper.find_theme("NoSuchShow").await.unwrap().is_empty());
-    assert_eq!(browser.visited.lock().unwrap().len(), 1);
 }

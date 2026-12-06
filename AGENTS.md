@@ -44,7 +44,6 @@ src/
     anime_themes.rs     # animethemes.moe GraphQL API
     archive_org.rs      # archive.org advancedsearch + metadata JSON API
     tv_tunes.rs         # televisiontunes.com browser automation
-    khinsider.rs        # downloads.khinsider.com browser automation (CDN direct)
     youtube.rs          # yt-dlp subprocess
 ```
 

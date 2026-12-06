@@ -5,7 +5,6 @@ use audio_theme_downloader::orchestrator::{Orchestrator, OrchestratorConfig};
 use audio_theme_downloader::scrapers::ThemeScraper;
 use audio_theme_downloader::scrapers::anime_themes::AnimeThemesScraper;
 use audio_theme_downloader::scrapers::archive_org::ArchiveOrgScraper;
-use audio_theme_downloader::scrapers::khinsider::KhinsiderScraper;
 use audio_theme_downloader::scrapers::tv_tunes::TvTunesScraper;
 use audio_theme_downloader::scrapers::youtube::YouTubeScraper;
 use audio_theme_downloader::validate_input_path;
@@ -22,7 +21,7 @@ use tracing_subscriber::EnvFilter;
 pub enum ContentMode {
     /// TV shows only (TelevisionTunes + YouTube)
     Tv,
-    /// Anime only (AnimeThemes + Archive.org + Khinsider + YouTube)
+    /// Anime only (AnimeThemes + Archive.org + YouTube)
     Anime,
     /// YouTube only (no other sources)
     Youtube,
@@ -92,8 +91,15 @@ fn check_dependency(command: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// Whether a mode drives any browser-backed scraper. Anime and YouTube-only
+/// modes use REST and subprocess sources, so the lazy `SharedBrowser` never
+/// launches Chrome and dependency checks should not mention it.
+fn mode_needs_browser(mode: ContentMode) -> bool {
+    matches!(mode, ContentMode::Tv | ContentMode::Both)
+}
+
 /// Validate all required external dependencies
-fn validate_dependencies() -> Result<(), String> {
+fn validate_dependencies(mode: ContentMode) -> Result<(), String> {
     let mut missing = Vec::new();
 
     if !check_dependency("ffmpeg") {
@@ -106,7 +112,8 @@ fn validate_dependencies() -> Result<(), String> {
 
     // Check for chromium (used by chromiumoxide)
     // Note: chromiumoxide can download chromium automatically, so we just warn
-    if !check_dependency("chromium")
+    if mode_needs_browser(mode)
+        && !check_dependency("chromium")
         && !check_dependency("chromium-browser")
         && !check_dependency("google-chrome")
     {
@@ -202,11 +209,10 @@ fn init_scrapers(
             ]
         }
         ContentMode::Anime => {
-            // Anime mode: AnimeThemes + Archive.org + Khinsider + YouTube
+            // Anime mode: AnimeThemes + Archive.org + YouTube
             vec![
                 Box::new(AnimeThemesScraper::new()),
                 Box::new(ArchiveOrgScraper::new()),
-                Box::new(KhinsiderScraper::new(pages.clone())),
                 Box::new(YouTubeScraper::with_cookies_from_browser(
                     cookies_from_browser,
                 )),
@@ -224,7 +230,6 @@ fn init_scrapers(
                 Box::new(TvTunesScraper::new(pages.clone())),
                 Box::new(AnimeThemesScraper::new()),
                 Box::new(ArchiveOrgScraper::new()),
-                Box::new(KhinsiderScraper::new(pages.clone())),
                 Box::new(YouTubeScraper::with_cookies_from_browser(
                     cookies_from_browser,
                 )),
@@ -245,7 +250,7 @@ async fn main() {
     }
 
     // Validate dependencies
-    if let Err(err) = validate_dependencies() {
+    if let Err(err) = validate_dependencies(args.mode) {
         eprintln!("{}", err.red());
         process::exit(1);
     }
