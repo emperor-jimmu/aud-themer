@@ -2,9 +2,10 @@ use anyhow::{Context, Result};
 use async_trait::async_trait;
 use futures::StreamExt;
 use reqwest::Client;
+use std::io::{IsTerminal, Write};
 use std::path::Path;
 use std::sync::LazyLock;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::fs;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -13,6 +14,29 @@ use crate::ffmpeg::convert_audio;
 use crate::scrapers::ThemeSource;
 use crate::subprocess::run_captured;
 use crate::utils::validate_file_size;
+
+/// One-line download progress; plain byte count when the server omits
+/// Content-Length. Pure so tests pin the format without a terminal.
+#[must_use]
+fn progress_line(downloaded: u64, total: Option<u64>) -> String {
+    const WIDTH: usize = 20;
+    let mb = |bytes: u64| bytes as f64 / (1024.0 * 1024.0);
+    match total.filter(|total| *total > 0) {
+        Some(total) => {
+            let ratio = (downloaded.min(total) as f64 / total as f64).clamp(0.0, 1.0);
+            let filled = (ratio * WIDTH as f64).round() as usize;
+            format!(
+                "  ⬇ [{}{}] {:>3}% {:.1}/{:.1} MB",
+                "#".repeat(filled),
+                "-".repeat(WIDTH - filled),
+                (ratio * 100.0).round(),
+                mb(downloaded),
+                mb(total)
+            )
+        }
+        None => format!("  ⬇ {:.1} MB", mb(downloaded)),
+    }
+}
 
 fn build_client(timeout_sec: u64) -> Client {
     Client::builder()
@@ -94,7 +118,10 @@ impl ThemePipeline {
             .await
             .context("Failed to create temp file")?;
 
+        let total_size = response.content_length();
         let mut stream = response.bytes_stream();
+        let progress = std::io::stdout().is_terminal();
+        let mut last_draw = Instant::now();
         let mut total_bytes: u64 = 0;
         while let Some(chunk) = stream.next().await {
             let chunk = chunk.context("Failed to read media chunk")?;
@@ -102,6 +129,16 @@ impl ThemePipeline {
             file.write_all(&chunk)
                 .await
                 .context("Failed to write media chunk")?;
+            if progress && last_draw.elapsed() >= Duration::from_millis(100) {
+                print!("\r{}", progress_line(total_bytes, total_size));
+                let _ = std::io::stdout().flush();
+                last_draw = Instant::now();
+            }
+        }
+        if progress {
+            // Hand the line back so the orchestrator's status line owns it.
+            print!("\r{}\r", " ".repeat(60));
+            let _ = std::io::stdout().flush();
         }
         drop(file);
         tracing::info!("[Fetcher] Downloaded {total_bytes} bytes ({content_type}) from {url}");
@@ -307,5 +344,28 @@ mod tests {
     fn download_args_omit_cookies_when_unset() {
         let args = ytdlp_download_args("https://youtu.be/x", "out", None);
         assert!(!args.iter().any(|a| a.contains("cookies")));
+    }
+
+    #[test]
+    fn progress_line_formats_known_and_unknown_totals() {
+        let half = progress_line(1_572_864, Some(3_145_728));
+        assert!(
+            half.contains("50%") && half.contains("##########"),
+            "{half}"
+        );
+        assert!(half.contains("1.5/3.0 MB"), "{half}");
+
+        let sizeless = progress_line(1_572_864, None);
+        assert!(
+            sizeless.contains("1.5 MB") && !sizeless.contains('%'),
+            "{sizeless}"
+        );
+
+        // Overhitting the header must clamp, never panic or draw >100%.
+        let over = progress_line(100_000_000, Some(3_145_728));
+        assert!(over.contains("100%"), "{over}");
+
+        let zero_total = progress_line(1_048_576, Some(0));
+        assert_eq!(zero_total, sizeless.replace("1.5 MB", "1.0 MB"));
     }
 }
