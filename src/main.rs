@@ -1,4 +1,5 @@
 use audio_theme_downloader::browser::SharedBrowser;
+use audio_theme_downloader::fetcher::ThemePipeline;
 use audio_theme_downloader::orchestrator::{Orchestrator, OrchestratorConfig};
 use audio_theme_downloader::scrapers::ThemeScraper;
 use audio_theme_downloader::scrapers::anime_themes::AnimeThemesScraper;
@@ -297,10 +298,11 @@ async fn main() {
     } else {
         Some(args.cookies_from_browser)
     };
-    let (scrapers, browsers) = init_scrapers(args.mode, cookies);
+    let (scrapers, browsers) = init_scrapers(args.mode, cookies.clone());
 
-    // Create orchestrator
-    let mut orchestrator = Orchestrator::with_cancel_flag(config, scrapers, ctrlc_flag);
+    // Create orchestrator with the real acquisition pipeline
+    let pipeline = std::sync::Arc::new(ThemePipeline::new(cookies));
+    let mut orchestrator = Orchestrator::with_fetcher(config, scrapers, pipeline, ctrlc_flag);
 
     // Start timer
     let start_time = Instant::now();

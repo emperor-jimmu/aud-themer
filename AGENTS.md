@@ -34,6 +34,7 @@ src/
   orchestrator.rs  # iterates scrapers in waterfall order; mode-agnostic
   browser.rs       # shared chromiumoxide browser instance
   ffmpeg.rs        # FFmpeg subprocess: audio extraction → MP3 320kbps
+  fetcher.rs       # ThemeFetcher seam: stream → temp → ffmpeg → size validate
   rate_limiter.rs  # 1–3 s random delay per source
   retry.rs         # exponential backoff, max 3 attempts, factor 2.0
   utils.rs         # strip_year_from_show_name, sanitize_for_subprocess, validate_file_size
@@ -49,20 +50,21 @@ src/
 
 - **Rust edition 2024** — requires Rust 1.85+. `let` chain syntax (`if !x && let Err(e) = ...`) is used in `orchestrator.rs`.
 - **`Cargo.lock` is gitignored** — unusual for a binary crate; no reproducible lockfile.
-- **All scrapers implement `ThemeScraper`**: `Ok(true)` = found, `Ok(false)` = not found (waterfall continues), `Err` = fatal.
+- **`ThemeScraper` finders only** (ADR-0001 in `docs/adr/`): `find_theme()` returns a priority-ordered `Vec<ThemeSource>` (`Http { url, referer }` | `YouTube { video_id }`); empty = not found (waterfall continues), `Err` = search failed (waterfall also continues). Acquisition is the separate `fetcher::ThemeFetcher` seam — `ThemePipeline` is the real adapter, tests use a fake.
+- **Dry run is an orchestrator concern**: it never calls the fetcher; scrapers have no `dry_run` parameter.
+- **Search name is sanitized once**: `ShowFolder.search_name` = year-stripped + char-sanitized before any scraper sees it; `sanitize_for_subprocess` still guards yt-dlp arguments.
 - **Scraper waterfall order** is set in `main.rs::init_scrapers()` based on `--mode`; `Orchestrator` is mode-agnostic.
 - **`SharedBrowser`** is a single chromiumoxide instance cloned across scrapers. Call `browser.close().await` explicitly after processing.
-- **Show names have year stripped** before querying any scraper (`"Show (2008)"` → `"Show"`).
 - **`sanitize_for_subprocess`** rejects shell metacharacters (`;|&\`<>$`), path traversal (`..`), and strings > 200 chars.
-- **File validation**: minimum 500 KB, accepted extensions `.mp3`/`.flac`/`.wav`, YouTube results capped at 10 minutes.
+- **File validation**: the fetcher enforces the 500 KB minimum on every download (failing sources the waterfall continues past); existing-theme scan accepts `.mp3`/`.flac`/`.wav`; YouTube results are capped at 10 minutes during search.
 - **Rate limiter is per-source-name** — each scraper has its own independent delay.
 
 ## Tests
 
-- All active property tests are `tests/properties_*.rs` at the `tests/` root.
+- All active property tests are `tests/properties_*.rs` at the `tests/` root (`properties_fetcher.rs` runs the real `ThemePipeline` against a local TCP responder; the ffmpeg-dependent branch is CI-safe without ffmpeg).
 - `tests/integration/`, `tests/unit/`, `tests/properties/` subdirectories contain only Python `__pycache__` — remnants of a prior Python implementation, no Rust tests inside.
 - Property tests use `proptest` 1.5.
 
 ## CI
 
-CI (`.github/workflows/main.yml`) only runs on push to `main` and only **builds + publishes releases**. There is no CI step for `cargo test`, `cargo clippy`, or `cargo fmt` — run these locally before merging.
+CI (`.github/workflows/main.yml`) runs on push to `main`: a `cargo test` job, then **builds + publishes releases**. There is no CI step for `cargo clippy` or `cargo fmt` — run these locally before merging.

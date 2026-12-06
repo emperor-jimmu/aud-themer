@@ -2,25 +2,47 @@
 // Property tests for orchestrator module
 
 use async_trait::async_trait;
+use audio_theme_downloader::fetcher::ThemeFetcher;
 use audio_theme_downloader::orchestrator::{Orchestrator, OrchestratorConfig};
-use audio_theme_downloader::scrapers::ThemeScraper;
+use audio_theme_downloader::scrapers::{ThemeScraper, ThemeSource};
 use proptest::prelude::*;
 use std::fs;
 use std::path::Path;
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use tempfile::TempDir;
 
-// Mock scraper for testing
+fn test_config(force: bool, dry_run: bool) -> OrchestratorConfig {
+    OrchestratorConfig {
+        force,
+        dry_run,
+        verbose: false,
+        timeout: 30,
+    }
+}
+
+fn no_cancel() -> Arc<AtomicBool> {
+    Arc::new(AtomicBool::new(false))
+}
+
+fn dummy_sources() -> Vec<ThemeSource> {
+    vec![ThemeSource::Http {
+        url: "http://example.invalid/theme.mp3".to_string(),
+        referer: None,
+    }]
+}
+
+// Mock scraper: reports theme sources, never fetches (ADR-0001)
 struct MockScraper {
-    name: String,
+    name: &'static str,
     should_succeed: Arc<Mutex<bool>>,
     call_count: Arc<Mutex<usize>>,
 }
 
 impl MockScraper {
-    fn new(name: &str, should_succeed: bool) -> Self {
+    fn new(name: &'static str, should_succeed: bool) -> Self {
         Self {
-            name: name.to_string(),
+            name,
             should_succeed: Arc::new(Mutex::new(should_succeed)),
             call_count: Arc::new(Mutex::new(0)),
         }
@@ -29,27 +51,42 @@ impl MockScraper {
 
 #[async_trait]
 impl ThemeScraper for MockScraper {
-    async fn search_and_download(
-        &self,
-        _show_name: &str,
-        output_path: &Path,
-        _dry_run: bool,
-    ) -> anyhow::Result<bool> {
+    async fn find_theme(&self, _show_name: &str) -> anyhow::Result<Vec<ThemeSource>> {
         *self.call_count.lock().unwrap() += 1;
 
         let should_succeed = *self.should_succeed.lock().unwrap();
         if should_succeed {
-            // Create a dummy file
-            fs::write(output_path, b"mock theme data")?;
-            Ok(true)
+            Ok(dummy_sources())
         } else {
-            Ok(false)
+            Ok(Vec::new())
         }
     }
 
     fn source_name(&self) -> &'static str {
-        // Leak the string to get a 'static lifetime - acceptable in tests
-        Box::leak(self.name.clone().into_boxed_str())
+        self.name
+    }
+}
+
+// Fake fetcher: stands in for the acquisition seam
+#[derive(Default)]
+struct FakeFetcher {
+    calls: Arc<Mutex<usize>>,
+    failures_remaining: Arc<Mutex<usize>>,
+}
+
+#[async_trait]
+impl ThemeFetcher for FakeFetcher {
+    async fn fetch(&self, sources: &[ThemeSource], output_path: &Path) -> anyhow::Result<()> {
+        *self.calls.lock().unwrap() += 1;
+
+        if *self.failures_remaining.lock().unwrap() > 0 {
+            *self.failures_remaining.lock().unwrap() -= 1;
+            anyhow::bail!("fake fetch failure");
+        }
+
+        assert!(!sources.is_empty(), "fetch called with no sources");
+        fs::write(output_path, b"mock theme data")?;
+        Ok(())
     }
 }
 
@@ -89,25 +126,20 @@ async fn property_4_existing_theme_detection_skip() {
     fs::create_dir(show_folder.join("theme-music")).unwrap();
 
     // Create existing theme file in correct location
-    fs::write(show_folder.join("theme-music").join("theme.mp3"), b"existing theme").unwrap();
+    fs::write(
+        show_folder.join("theme-music").join("theme.mp3"),
+        b"existing theme",
+    )
+    .unwrap();
 
-    // Create orchestrator with force=false and NO scrapers (to avoid rate limiter delays)
-    let config = OrchestratorConfig {
-        force: false,
-        dry_run: false,
-        verbose: false,
-        timeout: 30,
-    };
+    // No scrapers: the show must be skipped before any fetch happens
+    let mut orchestrator = Orchestrator::new(test_config(false, false), vec![]);
 
-    let mut orchestrator = Orchestrator::new(config, vec![]);
-
-    // Process directory
     orchestrator
         .process_directory(temp_dir.path())
         .await
         .unwrap();
 
-    // Should have skipped the show
     assert_eq!(orchestrator.results().skipped, 1);
     assert_eq!(orchestrator.results().success, 0);
     assert_eq!(orchestrator.results().failed, 0);
@@ -125,28 +157,19 @@ async fn property_5_force_mode_deletes_existing() {
 
     let theme_path = show_folder.join("theme-music").join("theme.mp3");
     fs::write(&theme_path, b"old theme").unwrap();
-
-    // Verify file exists
     assert!(theme_path.exists());
 
-    // Create orchestrator with force=true
-    let config = OrchestratorConfig {
-        force: true,
-        dry_run: false,
-        verbose: false,
-        timeout: 30,
-    };
+    let fetcher = Arc::new(FakeFetcher::default());
+    let scrapers: Vec<Box<dyn ThemeScraper>> = vec![Box::new(MockScraper::new("TestSource", true))];
+    let mut orchestrator =
+        Orchestrator::with_fetcher(test_config(true, false), scrapers, fetcher, no_cancel());
 
-    let mock_scraper = Box::new(MockScraper::new("TestSource", true));
-    let mut orchestrator = Orchestrator::new(config, vec![mock_scraper]);
-
-    // Process directory
     orchestrator
         .process_directory(temp_dir.path())
         .await
         .unwrap();
 
-    // Should have succeeded (deleted old and downloaded new)
+    // Should have succeeded (deleted old and fetched new)
     assert_eq!(orchestrator.results().success, 1);
     assert_eq!(orchestrator.results().skipped, 0);
 
@@ -161,31 +184,23 @@ async fn property_5_force_mode_deletes_existing() {
 // and all prior scrapers fail, exactly K scrapers SHALL be invoked.
 #[tokio::test]
 async fn property_6_scraper_chain_short_circuit_case_1() {
-    // Test case: first scraper succeeds
     let temp_dir = TempDir::new().unwrap();
-    let show_folder = temp_dir.path().join("TestShow");
-    fs::create_dir(&show_folder).unwrap();
+    fs::create_dir(temp_dir.path().join("TestShow")).unwrap();
 
+    let fetcher = Arc::new(FakeFetcher::default());
     let scrapers: Vec<Box<dyn ThemeScraper>> = vec![
         Box::new(MockScraper::new("Scraper1", true)),
         Box::new(MockScraper::new("Scraper2", false)),
         Box::new(MockScraper::new("Scraper3", false)),
     ];
+    let mut orchestrator =
+        Orchestrator::with_fetcher(test_config(false, false), scrapers, fetcher, no_cancel());
 
-    let config = OrchestratorConfig {
-        force: false,
-        dry_run: false,
-        verbose: false,
-        timeout: 30,
-    };
-
-    let mut orchestrator = Orchestrator::new(config, scrapers);
     orchestrator
         .process_directory(temp_dir.path())
         .await
         .unwrap();
 
-    // Should have one success
     assert_eq!(orchestrator.results().success, 1);
 }
 
@@ -193,26 +208,27 @@ async fn property_6_scraper_chain_short_circuit_case_1() {
 #[tokio::test]
 async fn property_6_scraper_chain_short_circuit_case_2() {
     let temp_dir = TempDir::new().unwrap();
-    let show_folder = temp_dir.path().join("TestShow");
-    fs::create_dir(&show_folder).unwrap();
+    fs::create_dir(temp_dir.path().join("TestShow")).unwrap();
 
-    let should_succeed = Arc::new(Mutex::new(false));
+    let fetcher = Arc::new(FakeFetcher::default());
     let call_count_1 = Arc::new(Mutex::new(0usize));
     let call_count_2 = Arc::new(Mutex::new(0usize));
 
     let scrapers: Vec<Box<dyn ThemeScraper>> = vec![
-        Box::new(TestScraper::new("Scraper1", should_succeed.clone(), call_count_1.clone())),
-        Box::new(TestScraper::new("Scraper2", Arc::new(Mutex::new(true)), call_count_2.clone())),
+        Box::new(TestScraper::new(
+            "Scraper1",
+            Arc::new(Mutex::new(false)),
+            call_count_1.clone(),
+        )),
+        Box::new(TestScraper::new(
+            "Scraper2",
+            Arc::new(Mutex::new(true)),
+            call_count_2.clone(),
+        )),
     ];
+    let mut orchestrator =
+        Orchestrator::with_fetcher(test_config(false, false), scrapers, fetcher, no_cancel());
 
-    let config = OrchestratorConfig {
-        force: false,
-        dry_run: false,
-        verbose: false,
-        timeout: 30,
-    };
-
-    let mut orchestrator = Orchestrator::new(config, scrapers);
     orchestrator
         .process_directory(temp_dir.path())
         .await
@@ -225,15 +241,19 @@ async fn property_6_scraper_chain_short_circuit_case_2() {
 
 // Scraper with shared call counter for verification
 struct TestScraper {
-    name: String,
+    name: &'static str,
     should_succeed: Arc<Mutex<bool>>,
     call_count: Arc<Mutex<usize>>,
 }
 
 impl TestScraper {
-    fn new(name: &str, should_succeed: Arc<Mutex<bool>>, call_count: Arc<Mutex<usize>>) -> Self {
+    fn new(
+        name: &'static str,
+        should_succeed: Arc<Mutex<bool>>,
+        call_count: Arc<Mutex<usize>>,
+    ) -> Self {
         Self {
-            name: name.to_string(),
+            name,
             should_succeed,
             call_count,
         }
@@ -242,24 +262,17 @@ impl TestScraper {
 
 #[async_trait]
 impl ThemeScraper for TestScraper {
-    async fn search_and_download(
-        &self,
-        _show_name: &str,
-        output_path: &Path,
-        _dry_run: bool,
-    ) -> anyhow::Result<bool> {
+    async fn find_theme(&self, _show_name: &str) -> anyhow::Result<Vec<ThemeSource>> {
         *self.call_count.lock().unwrap() += 1;
-        let should_succeed = *self.should_succeed.lock().unwrap();
-        if should_succeed {
-            fs::write(output_path, b"mock theme data")?;
-            Ok(true)
+        if *self.should_succeed.lock().unwrap() {
+            Ok(dummy_sources())
         } else {
-            Ok(false)
+            Ok(Vec::new())
         }
     }
 
     fn source_name(&self) -> &'static str {
-        Box::leak(self.name.clone().into_boxed_str())
+        self.name
     }
 }
 
@@ -270,28 +283,16 @@ impl ThemeScraper for TestScraper {
 async fn property_7_error_isolation() {
     let temp_dir = TempDir::new().unwrap();
 
-    // Create multiple show folders
-    let show1 = temp_dir.path().join("Show1");
-    let show2 = temp_dir.path().join("Show2");
-    let show3 = temp_dir.path().join("Show3");
+    for name in ["Show1", "Show2", "Show3"] {
+        fs::create_dir(temp_dir.path().join(name)).unwrap();
+    }
 
-    fs::create_dir(&show1).unwrap();
-    fs::create_dir(&show2).unwrap();
-    fs::create_dir(&show3).unwrap();
+    let fetcher = Arc::new(FakeFetcher::default());
+    let scrapers: Vec<Box<dyn ThemeScraper>> =
+        vec![Box::new(MockScraper::new("FailingScraper", false))];
+    let mut orchestrator =
+        Orchestrator::with_fetcher(test_config(false, false), scrapers, fetcher, no_cancel());
 
-    // Create a scraper that always fails
-    let mock_scraper = Box::new(MockScraper::new("FailingScraper", false));
-
-    let config = OrchestratorConfig {
-        force: false,
-        dry_run: false,
-        verbose: false,
-        timeout: 30,
-    };
-
-    let mut orchestrator = Orchestrator::new(config, vec![mock_scraper]);
-
-    // Process directory - should not panic even though all shows fail
     orchestrator
         .process_directory(temp_dir.path())
         .await
@@ -303,21 +304,57 @@ async fn property_7_error_isolation() {
     assert_eq!(orchestrator.results().skipped, 0);
 }
 
+// A source whose fetch fails must fall through to the next scraper
+#[tokio::test]
+async fn test_fetch_failure_continues_waterfall() {
+    let temp_dir = TempDir::new().unwrap();
+    fs::create_dir(temp_dir.path().join("TestShow")).unwrap();
+
+    let fetcher = Arc::new(FakeFetcher {
+        failures_remaining: Arc::new(Mutex::new(1)),
+        ..FakeFetcher::default()
+    });
+    let count1 = Arc::new(Mutex::new(0usize));
+    let count2 = Arc::new(Mutex::new(0usize));
+
+    let scrapers: Vec<Box<dyn ThemeScraper>> = vec![
+        Box::new(TestScraper::new(
+            "Scraper1",
+            Arc::new(Mutex::new(true)),
+            count1.clone(),
+        )),
+        Box::new(TestScraper::new(
+            "Scraper2",
+            Arc::new(Mutex::new(true)),
+            count2.clone(),
+        )),
+    ];
+    let mut orchestrator = Orchestrator::with_fetcher(
+        test_config(false, false),
+        scrapers,
+        fetcher.clone(),
+        no_cancel(),
+    );
+
+    orchestrator
+        .process_directory(temp_dir.path())
+        .await
+        .unwrap();
+
+    // First source found but failed to fetch; second source delivered
+    assert_eq!(orchestrator.results().success, 1);
+    assert_eq!(*count1.lock().unwrap(), 1);
+    assert_eq!(*count2.lock().unwrap(), 1);
+    assert_eq!(*fetcher.calls.lock().unwrap(), 2);
+}
+
 // Additional unit test: Empty directory handling
 #[tokio::test]
 async fn test_empty_directory() {
     let temp_dir = TempDir::new().unwrap();
 
-    let config = OrchestratorConfig {
-        force: false,
-        dry_run: false,
-        verbose: false,
-        timeout: 30,
-    };
+    let mut orchestrator = Orchestrator::new(test_config(false, false), vec![]);
 
-    let mut orchestrator = Orchestrator::new(config, vec![]);
-
-    // Should handle empty directory gracefully
     let result = orchestrator.process_directory(temp_dir.path()).await;
     assert!(result.is_ok());
 
@@ -326,31 +363,68 @@ async fn test_empty_directory() {
     assert_eq!(orchestrator.results().failed, 0);
 }
 
-// Additional unit test: Dry run mode
+// Additional unit test: Dry run mode finds sources but never fetches
 #[tokio::test]
 async fn test_dry_run_mode() {
     let temp_dir = TempDir::new().unwrap();
     let show_folder = temp_dir.path().join("TestShow");
     fs::create_dir(&show_folder).unwrap();
-    fs::create_dir(show_folder.join("theme-music")).unwrap();
 
-    let config = OrchestratorConfig {
-        force: false,
-        dry_run: true,
-        verbose: false,
-        timeout: 30,
-    };
-
-    let mock_scraper = Box::new(MockScraper::new("TestSource", true));
-    let mut orchestrator = Orchestrator::new(config, vec![mock_scraper]);
+    let fetcher = Arc::new(FakeFetcher::default());
+    let scrapers: Vec<Box<dyn ThemeScraper>> = vec![Box::new(MockScraper::new("TestSource", true))];
+    let mut orchestrator = Orchestrator::with_fetcher(
+        test_config(false, true),
+        scrapers,
+        fetcher.clone(),
+        no_cancel(),
+    );
 
     orchestrator
         .process_directory(temp_dir.path())
         .await
         .unwrap();
 
-    // In dry run mode, the orchestrator still counts a "would download" as success
+    // A found source counts as "would download" success...
     assert_eq!(orchestrator.results().success, 1);
     assert_eq!(orchestrator.results().skipped, 0);
     assert_eq!(orchestrator.results().failed, 0);
+    // ...but nothing was fetched and nothing was written
+    assert_eq!(*fetcher.calls.lock().unwrap(), 0);
+    assert!(!show_folder.join("theme-music").join("theme.mp3").exists());
+    assert!(!show_folder.join("theme-music").exists());
+}
+
+// The search name handed to scrapers is year-stripped and sanitized once
+#[tokio::test]
+async fn test_search_name_is_sanitized_centrally() {
+    let temp_dir = TempDir::new().unwrap();
+    fs::create_dir(temp_dir.path().join("It's a Show! (2008)")).unwrap();
+
+    let seen = Arc::new(Mutex::new(String::new()));
+
+    struct RecordingScraper(Arc<Mutex<String>>);
+    #[async_trait]
+    impl ThemeScraper for RecordingScraper {
+        async fn find_theme(&self, show_name: &str) -> anyhow::Result<Vec<ThemeSource>> {
+            *self.0.lock().unwrap() = show_name.to_string();
+            Ok(Vec::new())
+        }
+        fn source_name(&self) -> &'static str {
+            "Recorder"
+        }
+    }
+
+    let fetcher = Arc::new(FakeFetcher::default());
+    let mut orchestrator = Orchestrator::with_fetcher(
+        test_config(false, false),
+        vec![Box::new(RecordingScraper(seen.clone()))],
+        fetcher,
+        no_cancel(),
+    );
+    orchestrator
+        .process_directory(temp_dir.path())
+        .await
+        .unwrap();
+
+    assert_eq!(*seen.lock().unwrap(), "Its a Show");
 }

@@ -1,13 +1,11 @@
 use anyhow::{Context, Result};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
-use std::path::Path;
 use tokio::process::Command;
 
-use super::ThemeScraper;
+use super::{ThemeScraper, ThemeSource};
 use crate::config::Config;
 use crate::utils::sanitize_for_subprocess;
-use crate::utils::sanitize_show_name_for_search;
 
 #[derive(Debug, Deserialize, Serialize)]
 struct VideoInfo {
@@ -114,63 +112,19 @@ impl YouTubeScraper {
 
         Ok(Some(video_info))
     }
-
-    async fn download_audio(&self, video_id: &str, output_path: &Path) -> Result<()> {
-        let url = format!("https://www.youtube.com/watch?v={}", video_id);
-
-        tracing::info!("[YouTube] Downloading audio from: {}", url);
-
-        // Use yt-dlp to download and extract audio as MP3
-        let mut cmd = Command::new("yt-dlp");
-        cmd.arg("--extract-audio")
-            .arg("--audio-format")
-            .arg("mp3")
-            .arg("--audio-quality")
-            .arg("0"); // Best quality
-
-        if let Some(ref browser) = self.cookies_from_browser {
-            cmd.arg("--cookies-from-browser").arg(browser);
-        }
-
-        let output =
-            cmd.arg("--output")
-                .arg(
-                    output_path.with_extension("").to_str().ok_or_else(|| {
-                        anyhow::anyhow!("Invalid output path: non-UTF-8 characters")
-                    })?,
-                )
-                .arg(&url)
-                .output()
-                .await
-                .context("Failed to execute yt-dlp for download")?;
-
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            tracing::error!("[YouTube] Download failed: {}", stderr);
-            anyhow::bail!("yt-dlp download failed: {}", stderr);
-        }
-
-        tracing::info!(
-            "[YouTube] Successfully downloaded to: {}",
-            output_path.display()
-        );
-        Ok(())
-    }
 }
 
 #[async_trait]
 impl ThemeScraper for YouTubeScraper {
-    async fn search_and_download(
-        &self,
-        show_name: &str,
-        output_path: &Path,
-        dry_run: bool,
-    ) -> Result<bool> {
-        let show_name = &sanitize_show_name_for_search(show_name);
+    async fn find_theme(&self, show_name: &str) -> Result<Vec<ThemeSource>> {
         tracing::info!("[YouTube] Starting search for: {}", show_name);
 
         let queries = Self::generate_search_queries(show_name);
         tracing::info!("[YouTube] Generated {} search queries", queries.len());
+
+        // Collect every acceptable candidate (ADR-0001): the fetcher tries them
+        // in order, replacing the old interleaved search/download fallback.
+        let mut sources = Vec::new();
 
         for (idx, query) in queries.iter().enumerate() {
             tracing::info!(
@@ -181,12 +135,9 @@ impl ThemeScraper for YouTubeScraper {
             );
 
             // Search for video
-            let video_info = match self.search_youtube(query).await? {
-                Some(info) => info,
-                None => {
-                    tracing::info!("[YouTube] No results for query: {}", query);
-                    continue;
-                }
+            let Some(video_info) = self.search_youtube(query).await? else {
+                tracing::info!("[YouTube] No results for query: {}", query);
+                continue;
             };
 
             // Check duration
@@ -202,36 +153,19 @@ impl ThemeScraper for YouTubeScraper {
             }
 
             // Get video ID
-            let video_id = match video_info.id {
-                Some(id) => id,
-                None => {
-                    tracing::warn!("[YouTube] Video info missing ID");
-                    continue;
-                }
+            let Some(video_id) = video_info.id else {
+                tracing::warn!("[YouTube] Video info missing ID");
+                continue;
             };
 
-            if dry_run {
-                let url = format!("https://www.youtube.com/watch?v={}", video_id);
-                tracing::info!("[YouTube] Dry run - would download from: {}", url);
-                return Ok(true);
-            }
-
-            // Download audio
-            match self.download_audio(&video_id, output_path).await {
-                Ok(_) => {
-                    tracing::info!("[YouTube] Successfully downloaded theme");
-                    return Ok(true);
-                }
-                Err(e) => {
-                    tracing::error!("[YouTube] Download failed: {}", e);
-                    continue; // Try next query
-                }
-            }
+            sources.push(ThemeSource::YouTube { video_id });
         }
 
-        // All queries exhausted
-        tracing::info!("[YouTube] All search queries exhausted, no suitable video found");
-        Ok(false)
+        if sources.is_empty() {
+            tracing::info!("[YouTube] All search queries exhausted, no suitable video found");
+        }
+
+        Ok(sources)
     }
 
     fn source_name(&self) -> &'static str {

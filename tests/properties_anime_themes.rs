@@ -90,7 +90,7 @@ proptest! {
             .iter()
             .map(|theme_type| AnimeTheme {
                 theme_type: theme_type.to_string(),
-                slug: format!("{}", theme_type),
+                slug: theme_type.to_string(),
                 entries: vec![],
             })
             .collect();

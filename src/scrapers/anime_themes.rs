@@ -1,17 +1,12 @@
 use anyhow::{Context, Result};
 use async_trait::async_trait;
-use futures::StreamExt;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
-use std::path::Path;
-use tokio::fs;
-use tokio::io::AsyncWriteExt;
 
-use super::ThemeScraper;
-use crate::config::{Config, USER_AGENT};
-use crate::ffmpeg::convert_audio;
+use super::{ThemeScraper, ThemeSource};
+use crate::config::Config;
+use crate::fetcher::api_client;
 use crate::retry::retry_with_backoff;
-use crate::utils::sanitize_show_name_for_search;
 
 const API_BASE_URL: &str = "https://api.animethemes.moe";
 
@@ -48,7 +43,6 @@ pub struct Video {
 
 pub struct AnimeThemesScraper {
     client: Client,
-    download_client: Client,
 }
 
 impl AnimeThemesScraper {
@@ -56,21 +50,7 @@ impl AnimeThemesScraper {
     #[must_use]
     pub fn new() -> Self {
         Self {
-            client: Client::builder()
-                .timeout(std::time::Duration::from_secs(Config::DEFAULT_TIMEOUT_SEC))
-                .user_agent(USER_AGENT.as_str())
-                .build()
-                .expect("Failed to build HTTP client"),
-            // Separate client for large file downloads with a generous but bounded timeout.
-            // The CDN can stall connections; 3 minutes is enough for a ~10MB webm file.
-            download_client: Client::builder()
-                .connect_timeout(std::time::Duration::from_secs(Config::DEFAULT_TIMEOUT_SEC))
-                .timeout(std::time::Duration::from_secs(
-                    Config::CDN_DOWNLOAD_TIMEOUT_SEC,
-                ))
-                .user_agent(USER_AGENT.as_str())
-                .build()
-                .expect("Failed to build download HTTP client"),
+            client: api_client(),
         }
     }
 
@@ -173,47 +153,6 @@ impl AnimeThemesScraper {
 
         Ok(best_match.cloned())
     }
-
-    async fn download_video(&self, url: &str, output_path: &Path) -> Result<()> {
-        tracing::info!("[AnimeThemes] Downloading video from: {}", url);
-
-        let response = self
-            .download_client
-            .get(url)
-            .header("Referer", "https://animethemes.moe/")
-            .header("Origin", "https://animethemes.moe")
-            .send()
-            .await
-            .context("Failed to download video")?;
-
-        let status = response.status();
-        tracing::info!("[AnimeThemes] Download response status: {}", status);
-
-        if !status.is_success() {
-            tracing::error!("[AnimeThemes] Download failed with status: {}", status);
-            anyhow::bail!("Failed to download video: HTTP {}", status);
-        }
-
-        // Stream the response body to disk in chunks to avoid timeout on large files
-        let mut file = fs::File::create(output_path)
-            .await
-            .context("Failed to create output file")?;
-
-        let mut stream = response.bytes_stream();
-        let mut total_bytes: u64 = 0;
-
-        while let Some(chunk) = stream.next().await {
-            let chunk = chunk.context("Failed to read video chunk")?;
-            total_bytes += chunk.len() as u64;
-            file.write_all(&chunk)
-                .await
-                .context("Failed to write video chunk")?;
-        }
-
-        tracing::info!("[AnimeThemes] Downloaded {} bytes", total_bytes);
-        tracing::info!("[AnimeThemes] Video saved to: {}", output_path.display());
-        Ok(())
-    }
 }
 
 impl Default for AnimeThemesScraper {
@@ -224,25 +163,19 @@ impl Default for AnimeThemesScraper {
 
 #[async_trait]
 impl ThemeScraper for AnimeThemesScraper {
-    async fn search_and_download(
-        &self,
-        show_name: &str,
-        output_path: &Path,
-        dry_run: bool,
-    ) -> Result<bool> {
-        let show_name = &sanitize_show_name_for_search(show_name);
+    async fn find_theme(&self, show_name: &str) -> Result<Vec<ThemeSource>> {
         tracing::info!("[AnimeThemes] Starting search for: {}", show_name);
 
         // Search for anime
         let Some(anime) = self.search_anime(show_name).await? else {
             tracing::info!("[AnimeThemes] No anime found for: {}", show_name);
-            return Ok(false);
+            return Ok(Vec::new());
         };
 
         // Select best theme
         let Some(theme) = Self::select_best_theme(&anime.anime_themes) else {
             tracing::warn!("[AnimeThemes] No suitable theme found for: {}", anime.name);
-            return Ok(false);
+            return Ok(Vec::new());
         };
 
         tracing::info!(
@@ -254,31 +187,15 @@ impl ThemeScraper for AnimeThemesScraper {
         // Extract video URL
         let Some(video_url) = Self::extract_video_url(theme) else {
             tracing::warn!("[AnimeThemes] No video URL found for theme: {}", theme.slug);
-            return Ok(false);
+            return Ok(Vec::new());
         };
 
         tracing::info!("[AnimeThemes] Video URL: {}", video_url);
 
-        if dry_run {
-            tracing::info!("[AnimeThemes] Dry run - would download from: {}", video_url);
-            return Ok(true);
-        }
-
-        // Download video to temporary file
-        let temp_video = output_path.with_extension("temp.webm");
-        self.download_video(&video_url, &temp_video).await?;
-
-        // Convert to MP3
-        tracing::info!("[AnimeThemes] Converting to MP3");
-        convert_audio(&temp_video, output_path, Config::AUDIO_BITRATE)
-            .await
-            .context("Failed to convert video to MP3")?;
-
-        // Clean up temporary file
-        let _ = fs::remove_file(&temp_video).await;
-        tracing::info!("[AnimeThemes] Successfully downloaded and converted theme");
-
-        Ok(true)
+        Ok(vec![ThemeSource::Http {
+            url: video_url,
+            referer: Some("https://animethemes.moe/"),
+        }])
     }
 
     fn source_name(&self) -> &'static str {

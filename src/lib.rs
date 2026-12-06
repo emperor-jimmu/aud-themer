@@ -1,5 +1,6 @@
 pub mod browser;
 pub mod config;
+pub mod fetcher;
 pub mod ffmpeg;
 pub mod orchestrator;
 pub mod rate_limiter;

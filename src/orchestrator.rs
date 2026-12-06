@@ -1,7 +1,11 @@
 use crate::config::Config;
+use crate::fetcher::{ThemeFetcher, ThemePipeline};
 use crate::rate_limiter::RateLimiter;
 use crate::scrapers::ThemeScraper;
-use crate::utils::{get_file_size_formatted, strip_year_from_show_name, validate_show_name};
+use crate::utils::{
+    get_file_size_formatted, sanitize_show_name_for_search, strip_year_from_show_name,
+    validate_show_name,
+};
 use anyhow::Result;
 use colored::Colorize;
 use std::fs;
@@ -40,31 +44,42 @@ pub struct ShowFolder {
     pub path: PathBuf,
     /// Original folder name
     pub name: String,
-    /// Search name with year stripped (e.g., "The Simpsons (1989)" -> "The Simpsons")
+    /// The canonical search name: year stripped and search-unsafe characters
+    /// removed (ADR-0001 — scrapers never sanitize themselves)
     pub search_name: String,
 }
 
-/// Result of processing a single show
-#[derive(Debug, Clone)]
-pub enum ShowResult {
-    /// Theme was successfully downloaded
-    Success {
-        source: String,
-        file_size: String,
-        duration: String,
-    },
-    /// Show was skipped (already has theme)
-    Skipped { reason: String },
-    /// All sources failed to find/download theme
-    Failed { attempted_sources: Vec<String> },
-    /// Dry run mode (no actual download)
-    DryRun,
+impl ShowFolder {
+    /// Directory where the theme file lives
+    #[must_use]
+    pub fn theme_dir(&self) -> PathBuf {
+        self.path.join("theme-music")
+    }
+
+    /// Path of the final theme file
+    #[must_use]
+    pub fn theme_path(&self) -> PathBuf {
+        self.theme_dir().join("theme.mp3")
+    }
+
+    /// Name of an existing theme file, across all accepted extensions
+    #[must_use]
+    pub fn existing_theme(&self) -> Option<String> {
+        let dir = self.theme_dir();
+        Config::THEME_EXTENSIONS.iter().find_map(|ext| {
+            let theme_file = format!("theme{ext}");
+            dir.join(&theme_file).exists().then_some(theme_file)
+        })
+    }
 }
 
-/// Main orchestrator that coordinates directory scanning and scraper execution
+/// Main orchestrator that coordinates directory scanning, scraper searching,
+/// and theme acquisition through the `ThemeFetcher` seam
 pub struct Orchestrator {
     /// List of scrapers to try in priority order
     scrapers: Vec<Box<dyn ThemeScraper>>,
+    /// Acquisition seam: turns found theme sources into a file on disk
+    fetcher: Arc<dyn ThemeFetcher>,
     /// Rate limiter to prevent overwhelming sources
     rate_limiter: RateLimiter,
     /// Configuration options
@@ -76,23 +91,30 @@ pub struct Orchestrator {
 }
 
 impl Orchestrator {
-    /// Create a new orchestrator with the given configuration and scrapers
+    /// Create a new orchestrator using the real theme pipeline
     #[must_use]
     pub fn new(config: OrchestratorConfig, scrapers: Vec<Box<dyn ThemeScraper>>) -> Self {
-        Self::with_cancel_flag(config, scrapers, Arc::new(AtomicBool::new(false)))
+        Self::with_fetcher(
+            config,
+            scrapers,
+            Arc::new(ThemePipeline::new(None)),
+            Arc::new(AtomicBool::new(false)),
+        )
     }
 
-    /// Create a new orchestrator with a cancellation flag for graceful shutdown
+    /// Create a new orchestrator with an explicit fetcher and cancellation flag
     #[must_use]
-    pub fn with_cancel_flag(
+    pub fn with_fetcher(
         config: OrchestratorConfig,
         scrapers: Vec<Box<dyn ThemeScraper>>,
+        fetcher: Arc<dyn ThemeFetcher>,
         cancel_flag: Arc<AtomicBool>,
     ) -> Self {
         let rate_limiter = RateLimiter::new();
 
         Self {
             scrapers,
+            fetcher,
             rate_limiter,
             config,
             results: ProcessingResults::default(),
@@ -112,7 +134,6 @@ impl Orchestrator {
     ///
     /// Returns an error if the directory cannot be read or if there are critical I/O failures.
     pub async fn process_directory(&mut self, input_dir: &Path) -> Result<()> {
-        // Scan directory for show folders
         let show_folders = Self::scan_directory(input_dir)?;
 
         if show_folders.is_empty() {
@@ -123,17 +144,14 @@ impl Orchestrator {
             return Ok(());
         }
 
-        // Display total count
         println!(
             "\n{} {} show folders\n",
             "Found".green().bold(),
             show_folders.len()
         );
 
-        // Process each show folder
         let total = show_folders.len();
         for (index, show_folder) in show_folders.iter().enumerate() {
-            // Check for cancellation before each show
             if self.cancel_flag.load(Ordering::SeqCst) {
                 tracing::info!("Cancellation requested, stopping after {} shows", index);
                 println!(
@@ -149,7 +167,6 @@ impl Orchestrator {
             self.process_show(show_folder, folder_num, total).await;
         }
 
-        // Display summary
         self.display_summary();
 
         Ok(())
@@ -160,7 +177,6 @@ impl Orchestrator {
         tracing::info!("Scanning directory: {}", input_dir.display());
 
         let mut show_folders = Vec::new();
-
         let entries = fs::read_dir(input_dir)?;
 
         for entry in entries {
@@ -178,19 +194,15 @@ impl Orchestrator {
             };
 
             let path = entry.path();
-
-            // Skip if not a directory
             if !path.is_dir() {
                 continue;
             }
 
-            // Get folder name
             let name = match path.file_name() {
                 Some(n) => n.to_string_lossy().to_string(),
                 None => continue,
             };
 
-            // Validate show name
             if !validate_show_name(&name) {
                 tracing::warn!("Skipping folder '{}': invalid or too long name", name);
                 eprintln!(
@@ -201,9 +213,7 @@ impl Orchestrator {
                 continue;
             }
 
-            // Strip year from name for search
-            let search_name = strip_year_from_show_name(&name);
-
+            let search_name = sanitize_show_name_for_search(&strip_year_from_show_name(&name));
             tracing::debug!("Found show folder: {} (search: {})", name, search_name);
 
             show_folders.push(ShowFolder {
@@ -213,7 +223,6 @@ impl Orchestrator {
             });
         }
 
-        // Sort by name for reproducible processing order
         show_folders.sort_by(|a, b| a.name.cmp(&b.name));
 
         tracing::info!("Found {} show folders", show_folders.len());
@@ -238,19 +247,15 @@ impl Orchestrator {
             show_folder.name.bold()
         );
 
-        // Check for existing theme
-        if let Some(existing_theme) = Self::check_existing_theme(&show_folder.path) {
+        if let Some(existing_theme) = show_folder.existing_theme() {
             if self.config.force {
-                // Force mode: delete existing theme
                 tracing::info!("Force mode: deleting existing theme: {}", existing_theme);
                 println!(
                     "  {} Deleting existing theme: {}",
                     "⚠".yellow(),
                     existing_theme
                 );
-                if let Err(err) =
-                    fs::remove_file(show_folder.path.join("theme-music").join(&existing_theme))
-                {
+                if let Err(err) = fs::remove_file(show_folder.theme_dir().join(&existing_theme)) {
                     tracing::error!("Failed to delete existing theme: {}", err);
                     eprintln!(
                         "  {} Failed to delete existing theme: {}",
@@ -268,44 +273,45 @@ impl Orchestrator {
             }
         }
 
-        // Try scrapers in order
+        let theme_path = show_folder.theme_path();
+
+        // Ensure the theme-music directory exists before any acquisition
+        if !self.config.dry_run
+            && let Err(err) = fs::create_dir_all(show_folder.theme_dir())
+        {
+            tracing::error!("Failed to create theme-music directory: {}", err);
+            eprintln!(
+                "  {} Failed to create theme-music directory: {}",
+                "Error:".red(),
+                err
+            );
+            self.results.failed += 1;
+            return;
+        }
+
+        // Scraper waterfall: find sources, then hand them to the fetcher
         for scraper in &self.scrapers {
             let source_name = scraper.source_name();
-
             tracing::info!("Attempting scraper: {}", source_name);
             println!("  {} Trying {}...", "→".cyan(), source_name);
-
-            // Ensure theme-music directory exists
-            let theme_dir = show_folder.path.join("theme-music");
-            if !self.config.dry_run && let Err(err) = fs::create_dir_all(&theme_dir) {
-                tracing::error!("Failed to create theme-music directory: {}", err);
-                eprintln!(
-                    "  {} Failed to create theme-music directory: {}",
-                    "Error:".red(),
-                    err
-                );
-                self.results.failed += 1;
-                return;
-            }
 
             // Apply rate limiting (skip in dry run to speed up)
             if !self.config.dry_run {
                 self.rate_limiter.wait_if_needed(source_name).await;
             }
 
-            // Try to download (or simulate in dry run)
-            match scraper
-                .search_and_download(
-                    &show_folder.search_name,
-                    &show_folder.path.join("theme-music").join("theme.mp3"),
-                    self.config.dry_run,
-                )
-                .await
-            {
-                Ok(true) => {
-                    // Success (or would succeed in dry run)
+            match scraper.find_theme(&show_folder.search_name).await {
+                Ok(sources) if sources.is_empty() => {
+                    tracing::info!("Not found at {}", source_name);
+                    println!("  {} Not found at {}", "✗".red(), source_name);
+                }
+                Ok(sources) => {
                     if self.config.dry_run {
-                        tracing::info!("Dry run: Would download from {}", source_name);
+                        tracing::info!(
+                            "Dry run: would download {} theme source(s) from {}",
+                            sources.len(),
+                            source_name
+                        );
                         println!(
                             "  {} Would download from {}",
                             "✓".green().bold(),
@@ -315,71 +321,39 @@ impl Orchestrator {
                         return;
                     }
 
-                    // Verify the file was actually written
-                    let theme_path = show_folder.path.join("theme-music").join("theme.mp3");
-                    if !theme_path.exists() {
-                        tracing::warn!(
-                            "{} claimed success but theme file not found at: {}",
-                            source_name,
-                            theme_path.display()
-                        );
-                        eprintln!(
-                            "  {} {} reported success but file not found, trying next source",
-                            "⚠".yellow(),
-                            source_name
-                        );
-                        continue;
+                    match self.fetcher.fetch(&sources, &theme_path).await {
+                        Ok(()) => {
+                            let file_size = get_file_size_formatted(&theme_path);
+                            tracing::info!(
+                                "Successfully downloaded from {} ({})",
+                                source_name,
+                                file_size
+                            );
+                            println!(
+                                "  {} Downloaded from {} ({})",
+                                "✓".green().bold(),
+                                source_name.green(),
+                                file_size
+                            );
+                            self.results.success += 1;
+                            return;
+                        }
+                        Err(err) => {
+                            tracing::error!("Acquisition failed for {}: {}", source_name, err);
+                            eprintln!("  {} {} failed: {}", "✗".red(), source_name, err);
+                        }
                     }
-
-                    let file_size = get_file_size_formatted(&theme_path);
-                    tracing::info!(
-                        "Successfully downloaded from {} ({})",
-                        source_name,
-                        file_size
-                    );
-                    println!(
-                        "  {} Downloaded from {} ({})",
-                        "✓".green().bold(),
-                        source_name.green(),
-                        file_size
-                    );
-                    self.results.success += 1;
-                    return;
-                }
-                Ok(false) => {
-                    // Not found at this source
-                    tracing::info!("Not found at {}", source_name);
-                    println!("  {} Not found at {}", "✗".red(), source_name);
                 }
                 Err(err) => {
-                    // Error occurred
                     tracing::error!("Error with {}: {}", source_name, err);
                     eprintln!("  {} Error with {}: {}", "✗".red(), source_name, err);
                 }
             }
         }
 
-        // All sources failed
         tracing::warn!("Failed to find theme for: {}", show_folder.name);
         println!("  {} Failed to find theme", "✗".red().bold());
         self.results.failed += 1;
-    }
-
-    /// Check if a theme file already exists in the folder
-    fn check_existing_theme(folder_path: &Path) -> Option<String> {
-        for ext in Config::THEME_EXTENSIONS {
-            let theme_file = format!("theme{ext}");
-            let theme_path = folder_path.join("theme-music").join(&theme_file);
-            tracing::debug!(
-                "Checking for existing theme: {} (exists={})",
-                theme_path.display(),
-                theme_path.exists()
-            );
-            if theme_path.exists() {
-                return Some(theme_file);
-            }
-        }
-        None
     }
 
     /// Display summary of processing results
