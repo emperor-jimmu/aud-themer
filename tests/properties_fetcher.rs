@@ -93,6 +93,27 @@ async fn fetch_rejects_undersized_file() {
     assert!(!dir.path().join("theme.tmp").exists());
 }
 
+// A declared body over the 20 MB cap (whole-movie rip) is refused from the
+// header, before anything is written to disk.
+#[tokio::test]
+async fn fetch_rejects_oversized_declared_media() {
+    let base = serve(
+        "200 OK",
+        "audio/mpeg",
+        junk_bytes(audio_theme_downloader::config::Config::MAX_THEME_FILE_BYTES as usize + 1),
+    )
+    .await;
+    let dir = TempDir::new().unwrap();
+    let out = dir.path().join("theme.mp3");
+
+    let result = pipeline().fetch(&[http_source(&base)], &out).await;
+
+    let err = result.expect_err("100 MB+ media must be refused");
+    assert!(format!("{err:#}").contains("too large"), "{err:#}");
+    assert!(!out.exists());
+    assert!(!dir.path().join("theme.tmp").exists());
+}
+
 // A non-200 status fails the source without creating any file.
 #[tokio::test]
 async fn fetch_fails_on_http_error() {

@@ -18,11 +18,16 @@ const DOWNLOAD_BASE: &str = "https://archive.org/download";
 const THEME_TOKENS: [&str; 5] = ["opening", "op", "ed", "ending", "theme"];
 const AUDIO_EXTENSIONS: [&str; 3] = ["mp3", "flac", "ogg"];
 
-/// Pure: the advancedsearch URL. The name is quoted so stray Solr operators
-/// in it can't change the query; embedded quotes are dropped.
+/// Pure: the advancedsearch URL. Titles-only matching: the quoted fulltext
+/// query matched podcasts that merely mentioned the show (live probe), while
+/// `title:(...)` returns the OST items. The name stays quoted so stray Solr
+/// operators in it can't change the query; embedded quotes are dropped.
 #[must_use]
 pub fn search_url(show_name: &str) -> String {
-    let q = format!("\"{}\" AND mediatype:(audio)", show_name.replace('"', ""));
+    let q = format!(
+        "title:(\"{}\") AND mediatype:(audio)",
+        show_name.replace('"', "")
+    );
     let params = [
         ("q", q),
         ("fl[]", "identifier".to_string()),
@@ -49,7 +54,8 @@ pub fn download_url(identifier: &str, filename: &str) -> String {
 }
 
 /// Pick the theme track: one whose filename contains a theme token, else the
-/// first audio file (OST convention puts the opening at track 1).
+/// first audio file (OST convention puts the opening at track 1). Files
+/// announced over the size cap (whole-movie rips) are never candidates.
 #[must_use]
 pub fn select_audio_file(files: &[MetaFile]) -> Option<&MetaFile> {
     let audio: Vec<&MetaFile> = files
@@ -57,6 +63,11 @@ pub fn select_audio_file(files: &[MetaFile]) -> Option<&MetaFile> {
         .filter(|f| {
             let name = f.name.to_lowercase();
             AUDIO_EXTENSIONS.iter().any(|ext| name.ends_with(ext))
+        })
+        // Unknown sizes stay eligible; the fetcher re-checks while streaming.
+        .filter(|f| {
+            f.size_bytes()
+                .is_none_or(|s| s <= Config::MAX_THEME_FILE_BYTES)
         })
         .collect();
 
@@ -114,6 +125,17 @@ struct MetadataResponse {
 #[derive(Debug, Deserialize)]
 pub struct MetaFile {
     pub name: String,
+    /// Archive.org reports file sizes as decimal byte strings; absent on
+    /// some items.
+    #[serde(default)]
+    pub size: Option<String>,
+}
+
+impl MetaFile {
+    #[must_use]
+    pub fn size_bytes(&self) -> Option<u64> {
+        self.size.as_deref().and_then(|s| s.trim().parse().ok())
+    }
 }
 
 pub struct ArchiveOrgScraper {
@@ -156,33 +178,27 @@ impl ArchiveOrgScraper {
         Ok(Some(payload))
     }
 
-    async fn find_item(&self, show_name: &str) -> Result<Option<String>> {
+    async fn find_theme_candidates(&self, show_name: &str) -> Result<Vec<(String, String)>> {
         let url = search_url(show_name);
         tracing::info!("[ArchiveOrg] API request: {url}");
 
         let Some(search) = self.get_json::<SearchResponse>(&url).await? else {
-            return Ok(None);
+            return Ok(Vec::new());
         };
 
-        let Some(best) = search.response.docs.iter().max_by(|a, b| {
-            let score_a =
-                strsim::jaro_winkler(&a.title().to_lowercase(), &show_name.to_lowercase());
-            let score_b =
-                strsim::jaro_winkler(&b.title().to_lowercase(), &show_name.to_lowercase());
-            score_a
-                .partial_cmp(&score_b)
-                .unwrap_or(std::cmp::Ordering::Equal)
-        }) else {
-            tracing::info!("[ArchiveOrg] No items found for: {}", show_name);
-            return Ok(None);
-        };
-
-        tracing::info!(
-            "[ArchiveOrg] Best item: {} ({})",
-            best.title(),
-            best.identifier
-        );
-        Ok(Some(best.identifier.clone()))
+        let query = show_name.to_lowercase();
+        let mut docs: Vec<(f64, &SearchDoc)> = search
+            .response
+            .docs
+            .iter()
+            .map(|d| (strsim::jaro_winkler(&d.title().to_lowercase(), &query), d))
+            .filter(|(score, _)| *score >= Config::MIN_TITLE_SIMILARITY)
+            .collect();
+        docs.sort_by(|a, b| b.0.total_cmp(&a.0));
+        Ok(docs
+            .into_iter()
+            .map(|(_, d)| (d.identifier.clone(), d.title()))
+            .collect())
     }
 }
 
@@ -197,27 +213,26 @@ impl ThemeScraper for ArchiveOrgScraper {
     async fn find_theme(&self, show_name: &str) -> Result<Vec<ThemeSource>> {
         tracing::info!("[ArchiveOrg] Starting search for: {}", show_name);
 
-        // Search audio items for the show
-        let Some(identifier) = self.find_item(show_name).await? else {
-            return Ok(Vec::new());
-        };
+        // Walk candidates best-title-first; items whose files hold no
+        // theme-sized audio (video-only rips, oversized bootlegs) are skipped
+        // instead of dooming the whole source.
+        for (identifier, title) in self.find_theme_candidates(show_name).await? {
+            let metadata_url = format!("{METADATA_BASE}/{}", urlencoding::encode(&identifier));
+            let Some(metadata) = self.get_json::<MetadataResponse>(&metadata_url).await? else {
+                continue;
+            };
+            let Some(file) = select_audio_file(&metadata.files) else {
+                tracing::info!("[ArchiveOrg] No usable audio in: {identifier} ({title})");
+                continue;
+            };
 
-        // List the item's files
-        let metadata_url = format!("{METADATA_BASE}/{identifier}");
-        let Some(metadata) = self.get_json::<MetadataResponse>(&metadata_url).await? else {
-            return Ok(Vec::new());
-        };
+            let url = download_url(&identifier, &file.name);
+            tracing::info!("[ArchiveOrg] Selected track: {} -> {url}", file.name);
+            return Ok(vec![ThemeSource::Http { url, referer: None }]);
+        }
 
-        // Pick the theme track
-        let Some(file) = select_audio_file(&metadata.files) else {
-            tracing::warn!("[ArchiveOrg] No audio files in item: {identifier}");
-            return Ok(Vec::new());
-        };
-
-        let url = download_url(&identifier, &file.name);
-        tracing::info!("[ArchiveOrg] Selected track: {} -> {url}", file.name);
-
-        Ok(vec![ThemeSource::Http { url, referer: None }])
+        tracing::info!("[ArchiveOrg] No theme file found for: {}", show_name);
+        Ok(Vec::new())
     }
 
     fn source_name(&self) -> &'static str {
@@ -233,7 +248,7 @@ mod tests {
     fn search_url_quotes_name_and_pins_params() {
         let url = search_url("91 Days");
         assert!(url.starts_with("https://archive.org/advancedsearch.php?"));
-        assert!(url.contains("q=%2291%20Days%22%20AND%20mediatype%3A%28audio%29"));
+        assert!(url.contains("title%3A%28%2291%20Days%22%29%20AND%20mediatype%3A%28audio%29"));
         assert!(url.contains("output=json"));
 
         // Solr syntax in the name cannot escape the quoted phrase.
@@ -255,32 +270,54 @@ mod tests {
 
     #[test]
     fn prefers_theme_token_then_first_audio_file() {
-        let files: Vec<MetaFile> = ["cover.png", "12 - Finale.mp3", "01 - Opening Theme.mp3"]
-            .iter()
-            .map(|name| MetaFile {
-                name: (*name).to_string(),
-            })
-            .collect();
+        let file = |name: &str| MetaFile {
+            name: name.to_string(),
+            size: None,
+        };
+        let files = vec![
+            file("cover.png"),
+            file("12 - Finale.mp3"),
+            file("01 - Opening Theme.mp3"),
+        ];
         assert_eq!(
             select_audio_file(&files).unwrap().name,
             "01 - Opening Theme.mp3"
         );
 
-        let no_theme: Vec<MetaFile> = ["art.jpg", "03 - Crollo.mp3", "01 - Ouverture.flac"]
-            .iter()
-            .map(|name| MetaFile {
-                name: (*name).to_string(),
-            })
-            .collect();
+        let no_theme = vec![
+            file("art.jpg"),
+            file("03 - Crollo.mp3"),
+            file("01 - Ouverture.flac"),
+        ];
         assert_eq!(
             select_audio_file(&no_theme).unwrap().name,
             "03 - Crollo.mp3"
         );
 
-        let images: Vec<MetaFile> = vec![MetaFile {
-            name: "folder.jpg".to_string(),
-        }];
+        let images = vec![file("folder.jpg")];
         assert!(select_audio_file(&images).is_none());
+    }
+
+    #[test]
+    fn skips_files_over_the_size_cap() {
+        let sized = |name: &str, size: u64| MetaFile {
+            name: name.to_string(),
+            size: Some(size.to_string()),
+        };
+
+        // The theme-token hit is under the cap; the movie rip never competes.
+        let files = vec![
+            sized("entire show audio.mp3", 100_000_000),
+            sized("01 - Opening Theme.mp3", 2_000_000),
+        ];
+        assert_eq!(
+            select_audio_file(&files).unwrap().name,
+            "01 - Opening Theme.mp3"
+        );
+
+        // An item that is nothing but huge rips yields no candidate.
+        let only_big = vec![sized("full rip.flac", 100_000_000)];
+        assert!(select_audio_file(&only_big).is_none());
     }
 
     #[test]

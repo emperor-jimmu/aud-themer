@@ -7,6 +7,16 @@ impl Config {
     /// Minimum file size in bytes (500KB)
     pub const MIN_FILE_SIZE_BYTES: u64 = 500_000;
 
+    /// Maximum theme file size (20 MB): user uploads on archive.org-style
+    /// hosts include whole-movie audio rips; no real OP/ED comes close.
+    pub const MAX_THEME_FILE_BYTES: u64 = 20_000_000;
+
+    /// Fuzzy title fallbacks must resemble the folder name: measured real
+    /// picks score >= 0.79, junk hits (Pokemon XY&Z, "be human" for Ghost in
+    /// the Shell) cluster at 0.59-0.65. A borderline miss only costs a
+    /// fall-through, never a wrong download.
+    pub const MIN_TITLE_SIMILARITY: f64 = 0.75;
+
     /// Default network timeout in seconds
     pub const DEFAULT_TIMEOUT_SEC: u64 = 30;
 

@@ -111,6 +111,17 @@ impl ThemePipeline {
             .unwrap_or("")
             .to_lowercase();
 
+        // Refuse oversized rips from the header, before writing anything.
+        let total_size = response.content_length();
+        if let Some(size) = total_size
+            && size > Config::MAX_THEME_FILE_BYTES
+        {
+            anyhow::bail!(
+                "Media too large: {size} bytes exceeds the {} MB cap",
+                Config::MAX_THEME_FILE_BYTES / 1_000_000
+            );
+        }
+
         // Stream to a temp file next to the output; the final file only ever
         // appears via rename, so failures leave no partial theme behind.
         let temp_path = output_path.with_extension("tmp");
@@ -118,7 +129,6 @@ impl ThemePipeline {
             .await
             .context("Failed to create temp file")?;
 
-        let total_size = response.content_length();
         let mut stream = response.bytes_stream();
         let progress = std::io::stdout().is_terminal();
         let mut last_draw = Instant::now();
@@ -126,6 +136,11 @@ impl ThemePipeline {
         while let Some(chunk) = stream.next().await {
             let chunk = chunk.context("Failed to read media chunk")?;
             total_bytes += chunk.len() as u64;
+            if total_bytes > Config::MAX_THEME_FILE_BYTES {
+                drop(file);
+                remove_silently(&temp_path).await;
+                anyhow::bail!("Download exceeded the size cap; source skipped");
+            }
             file.write_all(&chunk)
                 .await
                 .context("Failed to write media chunk")?;

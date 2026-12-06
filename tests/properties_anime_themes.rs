@@ -73,7 +73,7 @@ proptest! {
             .fold(0.0, f64::max);
 
         let result = AnimeThemesScraper::select_best_match(&anime_list, &query);
-        if best_score >= AnimeThemesScraper::MIN_MATCH_SIMILARITY {
+        if best_score >= audio_theme_downloader::config::Config::MIN_TITLE_SIMILARITY {
             prop_assert!(result.is_some(), "a candidate over the floor must be picked");
         } else {
             prop_assert!(result.is_none(), "no candidate over the floor must be picked");

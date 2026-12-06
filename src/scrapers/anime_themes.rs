@@ -252,14 +252,10 @@ impl AnimeThemesScraper {
         }
     }
 
-    /// Measured on real pairs: correct picks score >= 0.79, junk fuzzy hits
-    /// (Pokemon XY&Z for "Nonexistent Show Xyz") cluster around 0.59-0.65.
-    /// 0.75 sits in the gap; a borderline miss just falls to the next source.
-    pub const MIN_MATCH_SIMILARITY: f64 = 0.75;
-
     /// Select the best matching anime from search results, comparing the
     /// query against both the romaji and english titles (the stored "main"
-    /// title is not always the one folder names resemble).
+    /// title is not always the one folder names resemble). Hits below
+    /// `Config::MIN_TITLE_SIMILARITY` are rejected outright.
     #[must_use]
     pub fn select_best_match<'a>(anime_list: &'a [Anime], query: &str) -> Option<&'a Anime> {
         let query_lower = query.to_lowercase();
@@ -274,7 +270,7 @@ impl AnimeThemesScraper {
         };
         anime_list
             .iter()
-            .filter(|anime| score(anime) >= Self::MIN_MATCH_SIMILARITY)
+            .filter(|anime| score(anime) >= Config::MIN_TITLE_SIMILARITY)
             .max_by(|a, b| score(a).total_cmp(&score(b)))
     }
 
