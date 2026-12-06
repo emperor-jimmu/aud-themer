@@ -12,6 +12,9 @@ impl Config {
 
     /// Download timeout in seconds
     pub const DOWNLOAD_TIMEOUT_SEC: u64 = 60;
+    /// Flat-playlist YouTube searches are listing-only; a stalled one is
+    /// skipped like any failed query, and 20 s is >5x the typical 3.5 s.
+    pub const YT_SEARCH_TIMEOUT_SEC: u64 = 20;
 
     /// CDN download timeout in seconds (for streaming large video files)
     /// 3 minutes is generous for a ~10MB webm; if it stalls, fall through to next source

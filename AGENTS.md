@@ -58,7 +58,7 @@ src/
 - **`SharedBrowser` implements `browser::BrowserPages`**: `snapshot(url, selector)` returns a `PageSnapshot` (body text + absolute links); launch/lock/retry/render-wait and tab cleanup are internal. Browser scrapers take `Arc<dyn BrowserPages>` and are tested with a scripted adapter — no Chrome in tests. Call `browser.close().await` explicitly after processing.
 - **`sanitize_for_subprocess`** rejects shell metacharacters (`;|&\`<>$`), path traversal (`..`), and strings > 200 chars.
 - **File validation**: the fetcher enforces the 500 KB minimum on every download (failing sources the waterfall continues past); existing-theme scan accepts `.mp3`/`.flac`/`.wav`; YouTube results are capped at 10 minutes during search.
-- **Subprocess commands are values**: argv is built by pure builders (`ffmpeg::convert_args`, `youtube::ytdlp_search_args`, `fetcher::ytdlp_download_args`) and executed only via `subprocess::run_captured`; tests pin flags without spawning real tools. yt-dlp search is bounded by `DOWNLOAD_TIMEOUT_SEC` (timeout = skip query, not abort).
+- **Subprocess commands are values**: argv is built by pure builders (`ffmpeg::convert_args`, `youtube::ytdlp_search_args`, `fetcher::ytdlp_download_args`) and executed only via `subprocess::run_captured`; tests pin flags without spawning real tools. yt-dlp search is flat-playlist (listing only, no per-result player extraction) and bounded by `YT_SEARCH_TIMEOUT_SEC` (timeout = skip query, not abort).
 - **Rate limiter is per-source-name** — each scraper has its own independent delay.
 
 ## Tests

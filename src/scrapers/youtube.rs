@@ -8,11 +8,16 @@ use crate::subprocess::{RunError, run_captured};
 use crate::utils::sanitize_for_subprocess;
 
 /// The yt-dlp argv for a metadata search, built as a pure value (testable).
+/// `--flat-playlist` makes yt-dlp list search results only instead of fully
+/// extracting each hit (signature/n-challenge resolution), which is both
+/// ~10x faster and immune to broken JS-extraction environments. Flat search
+/// entries still carry id/title/duration - everything the scraper needs.
 #[must_use]
 pub fn ytdlp_search_args(safe_query: &str, cookies_browser: Option<&str>) -> Vec<String> {
     let mut args = vec![
         "--dump-json".to_string(),
         "--skip-download".into(),
+        "--flat-playlist".into(),
         "--default-search".into(),
         "ytsearch1".into(),
     ];
@@ -111,7 +116,8 @@ impl YouTubeScraper {
 
         // Use yt-dlp to search and get video info
         let args = ytdlp_search_args(&safe_query, self.cookies_from_browser.as_deref());
-        let output = match run_captured("yt-dlp", &args, Some(Config::DOWNLOAD_TIMEOUT_SEC)).await {
+        let output = match run_captured("yt-dlp", &args, Some(Config::YT_SEARCH_TIMEOUT_SEC)).await
+        {
             Ok(output) => output,
             // A stalled search is skipped like any other failed query; only a
             // missing binary is fatal enough to abort the whole source.
@@ -226,6 +232,7 @@ mod tests {
             vec![
                 "--dump-json",
                 "--skip-download",
+                "--flat-playlist",
                 "--default-search",
                 "ytsearch1",
                 "--cookies-from-browser",
@@ -258,6 +265,15 @@ mod tests {
             .expect("video document must be picked");
         assert_eq!(info.id.as_deref(), Some("jkd__a6WmS4"));
         assert_eq!(info.duration, Some(92.5));
+    }
+
+    #[test]
+    fn parses_flat_search_entry_line() {
+        // Trimmed real `--flat-playlist --dump-json` search result (2026-12).
+        let entry = r#"{"_type": "url", "ie_key": "Youtube", "id": "jkd__a6WmS4", "title": "91 Days - Opening | Signal", "duration": 100}"#;
+        let info = parse_video_json(entry).expect("flat entry must parse as the video");
+        assert_eq!(info.id.as_deref(), Some("jkd__a6WmS4"));
+        assert_eq!(info.duration, Some(100.0));
     }
 
     #[test]
