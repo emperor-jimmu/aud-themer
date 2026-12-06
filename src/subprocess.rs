@@ -3,6 +3,37 @@ use std::time::Duration;
 use tokio::process::Command;
 use tokio::time::timeout;
 
+/// Kill a spawned child *and its whole tree* synchronously.
+///
+/// `kill_on_drop` only kills the direct child — but on Windows the pip-installed
+/// `yt-dlp` is a batch shim that spawns a nested `yt-dlp.exe`; killing the head
+/// leaves the grandchild running as an orphan that keeps writing its captured
+/// output wherever the console points (the JSON dumps) and can stall
+/// collection. Task-tree kill on Windows, plain SIGKILL elsewhere (no shim
+/// nesting there). Spawns and returns — never blocks, lock-safe to call while
+/// other tasks hold process locks.
+fn kill_tree(pid: u32) {
+    #[cfg(windows)]
+    let killed = std::process::Command::new("taskkill")
+        .args(["/PID", &pid.to_string(), "/T", "/F"])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .is_ok();
+
+    #[cfg(not(windows))]
+    let killed = {
+        extern "C" {
+            fn kill(p: i32, sig: i32) -> i32;
+        }
+        unsafe { kill(pid as i32, 9) == 0 }
+    };
+
+    if !killed {
+        tracing::debug!("process tree kill failed for pid {pid}");
+    }
+}
+
 /// Failures that happen before a process produces an exit status.
 #[derive(Debug, thiserror::Error)]
 pub enum RunError {
@@ -42,14 +73,23 @@ pub async fn run_captured(
             bin: bin.to_string(),
             source,
         })?;
+    let pid = child.id();
 
     let output = match timeout_secs {
-        Some(secs) => timeout(Duration::from_secs(secs), child.wait_with_output())
-            .await
-            .map_err(|_| RunError::Timeout {
+        Some(secs) => {
+            let result = timeout(Duration::from_secs(secs), child.wait_with_output()).await;
+            if result.is_err()
+                && let Some(pid) = pid
+            {
+                // kill_on_drop took the direct child; sweep the whole tree
+                // (shim-spawned grandchildren would otherwise orphan).
+                kill_tree(pid);
+            }
+            result.map_err(|_| RunError::Timeout {
                 bin: bin.to_string(),
                 secs,
-            })?,
+            })?
+        }
         None => child.wait_with_output().await,
     }
     .map_err(|source| RunError::Spawn {
