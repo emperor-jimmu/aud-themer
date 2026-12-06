@@ -7,30 +7,14 @@ use audio_theme_downloader::browser::{BrowserPages, PageLink, PageSnapshot};
 use audio_theme_downloader::scrapers::ThemeScraper;
 use audio_theme_downloader::scrapers::ThemeSource;
 use audio_theme_downloader::scrapers::khinsider::KhinsiderScraper;
-use audio_theme_downloader::scrapers::themes_moe::ThemesMoeScraper;
 use audio_theme_downloader::scrapers::tv_tunes::TvTunesScraper;
 use std::sync::{Arc, Mutex};
-
-/// Answers every snapshot with the same canned page; records visited URLs.
-#[derive(Default)]
-struct ScriptedBrowser {
-    page: PageSnapshot,
-    visited: Mutex<Vec<String>>,
-}
 
 /// Answers per URL substring; errors if a page was requested unscripted.
 #[derive(Default)]
 struct UrlMapBrowser {
     pages: Vec<(String, PageSnapshot)>,
     visited: Mutex<Vec<String>>,
-}
-
-#[async_trait]
-impl BrowserPages for ScriptedBrowser {
-    async fn snapshot(&self, url: &str, _selector: &str) -> Result<PageSnapshot> {
-        self.visited.lock().unwrap().push(url.to_string());
-        Ok(self.page.clone())
-    }
 }
 
 #[async_trait]
@@ -64,82 +48,6 @@ fn http_url(sources: &[ThemeSource]) -> Option<String> {
         ThemeSource::Http { url, .. } => Some(url.clone()),
         ThemeSource::YouTube { .. } => None,
     })
-}
-
-// --- Themes.moe selection ---
-
-#[tokio::test]
-async fn themes_moe_picks_first_op_text_link() {
-    let browser = ScriptedBrowser {
-        page: page(
-            "results",
-            vec![
-                link("ED1", "https://cdn.moe/show-ed1.webm"),
-                link("OP1", "https://cdn.moe/show-op1.webm"),
-                link("OP2", "https://cdn.moe/show-op2.webm"),
-            ],
-        ),
-        visited: Mutex::new(Vec::new()),
-    };
-    let scraper = ThemesMoeScraper::new(Arc::new(browser));
-
-    let sources = scraper.find_theme("Show").await.unwrap();
-
-    assert_eq!(
-        http_url(&sources).as_deref(),
-        Some("https://cdn.moe/show-op1.webm")
-    );
-    assert!(matches!(
-        &sources[0],
-        ThemeSource::Http {
-            referer: Some("https://animethemes.moe/"),
-            ..
-        }
-    ));
-}
-
-#[tokio::test]
-async fn themes_moe_falls_back_to_href_op_pattern() {
-    let browser = ScriptedBrowser {
-        page: page(
-            "results",
-            vec![link("Theme", "https://cdn.moe/show-OP-webm.webm")],
-        ),
-        visited: Mutex::new(Vec::new()),
-    };
-    let scraper = ThemesMoeScraper::new(Arc::new(browser));
-
-    let sources = scraper.find_theme("Show").await.unwrap();
-
-    assert_eq!(
-        http_url(&sources).as_deref(),
-        Some("https://cdn.moe/show-OP-webm.webm")
-    );
-}
-
-#[tokio::test]
-async fn themes_moe_no_anime_found_is_not_found() {
-    for body in ["No anime found", "No results available"] {
-        let browser = ScriptedBrowser {
-            page: page(body, vec![link("OP1", "https://cdn.moe/x.webm")]),
-            visited: Mutex::new(Vec::new()),
-        };
-        let scraper = ThemesMoeScraper::new(Arc::new(browser));
-        assert!(
-            scraper.find_theme("Show").await.unwrap().is_empty(),
-            "{body} must mean not found"
-        );
-    }
-}
-
-#[tokio::test]
-async fn themes_moe_no_links_is_not_found() {
-    let browser = ScriptedBrowser {
-        page: page("results", Vec::new()),
-        visited: Mutex::new(Vec::new()),
-    };
-    let scraper = ThemesMoeScraper::new(Arc::new(browser));
-    assert!(scraper.find_theme("Show").await.unwrap().is_empty());
 }
 
 // --- TelevisionTunes two-page flow ---

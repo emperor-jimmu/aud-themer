@@ -6,7 +6,6 @@ use audio_theme_downloader::scrapers::ThemeScraper;
 use audio_theme_downloader::scrapers::anime_themes::AnimeThemesScraper;
 use audio_theme_downloader::scrapers::archive_org::ArchiveOrgScraper;
 use audio_theme_downloader::scrapers::khinsider::KhinsiderScraper;
-use audio_theme_downloader::scrapers::themes_moe::ThemesMoeScraper;
 use audio_theme_downloader::scrapers::tv_tunes::TvTunesScraper;
 use audio_theme_downloader::scrapers::youtube::YouTubeScraper;
 use audio_theme_downloader::validate_input_path;
@@ -23,7 +22,7 @@ use tracing_subscriber::EnvFilter;
 pub enum ContentMode {
     /// TV shows only (TelevisionTunes + YouTube)
     Tv,
-    /// Anime only (Themes.moe + AnimeThemes + YouTube)
+    /// Anime only (AnimeThemes + Archive.org + Khinsider + YouTube)
     Anime,
     /// YouTube only (no other sources)
     Youtube,
@@ -203,9 +202,8 @@ fn init_scrapers(
             ]
         }
         ContentMode::Anime => {
-            // Anime mode: Themes.moe + AnimeThemes + Archive.org + Khinsider + YouTube
+            // Anime mode: AnimeThemes + Archive.org + Khinsider + YouTube
             vec![
-                Box::new(ThemesMoeScraper::new(pages.clone())),
                 Box::new(AnimeThemesScraper::new()),
                 Box::new(ArchiveOrgScraper::new()),
                 Box::new(KhinsiderScraper::new(pages.clone())),
@@ -224,7 +222,6 @@ fn init_scrapers(
             // Both mode: all sources
             vec![
                 Box::new(TvTunesScraper::new(pages.clone())),
-                Box::new(ThemesMoeScraper::new(pages.clone())),
                 Box::new(AnimeThemesScraper::new()),
                 Box::new(ArchiveOrgScraper::new()),
                 Box::new(KhinsiderScraper::new(pages.clone())),

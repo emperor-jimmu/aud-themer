@@ -3,7 +3,6 @@ use async_trait::async_trait;
 pub mod anime_themes;
 pub mod archive_org;
 pub mod khinsider;
-pub mod themes_moe;
 pub mod tv_tunes;
 pub mod youtube;
 
