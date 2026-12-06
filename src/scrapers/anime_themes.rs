@@ -20,7 +20,12 @@ const GRAPHQL_URL: &str = "https://rs.animethemes.moe/graphql";
 // searches every title field and returns the canonical spellings, which we
 // retry through `titleLike` as a best-effort fallback.
 const ANILIST_URL: &str = "https://graphql.anilist.co";
-const ANILIST_QUERY: &str = "query($search: String!){ Page(perPage: 3){ media(search: $search, type: ANIME){ title{ romaji english } } } }";
+const ANILIST_QUERY: &str = "query($search: String!){ Page(perPage: 3){ media(search: $search, type: ANIME){ id title{ romaji english } } } }";
+
+/// AnimeThemes links every anime to external-site ids (AniList, MAL, ...).
+/// Bridging by id finds the exact row even when the two sites spell the same
+/// title differently ("Hagure Yuusha no Estetica" vs "... no Aesthetica").
+const EXT_SITE_QUERY: &str = "query($ids: [Int!]!) { filterAnimeByExternalSite(site: ANILIST, id: $ids) { title { romaji english } themes { slug type entries { videos { nodes { link audio { link } } } } } } }";
 
 /// GraphQL document for a title search. Relations (`themes`, `entries`) are
 /// plain lists; `videos` is a connection and needs the custom `nodes` wrap.
@@ -140,6 +145,7 @@ struct AniListPage {
 
 #[derive(Debug, Deserialize)]
 struct AniListMedia {
+    id: Option<i64>,
     title: AniListTitle,
 }
 
@@ -147,6 +153,17 @@ struct AniListMedia {
 struct AniListTitle {
     romaji: Option<String>,
     english: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ExtSiteResponse {
+    data: Option<ExtSiteData>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ExtSiteData {
+    #[serde(rename = "filterAnimeByExternalSite")]
+    anime: Vec<GqlAnime>,
 }
 
 /// Candidate titles to retry through AnimeThemes: romaji before english for
@@ -262,15 +279,32 @@ impl AnimeThemesScraper {
 
         // A miss usually means an English/localized or differently punctuated
         // variant of the title AnimeThemes indexes. Ask AniList (which searches
-        // all title fields) for canonical spellings and retry each in turn.
+        // all title fields) and bridge the match into AnimeThemes.
         if nodes.is_empty() {
-            for candidate in self.resolve_via_anilist(show_name).await {
-                nodes = self.fetch_nodes(&candidate).await?;
+            let matches = self.resolve_via_anilist(show_name).await;
+
+            // Bridge by AniList id, one id at a time in AniList's relevance
+            // order: its top hit is the series, while batching every id would
+            // mix specials/movies into the fuzzy scoring (ACCA -> "Regards").
+            for id in matches.iter().filter_map(|m| m.id) {
+                nodes = self.fetch_nodes_by_anilist_id(id).await?;
                 if !nodes.is_empty() {
-                    tracing::info!(
-                        "[AnimeThemes] Resolved '{show_name}' via AniList as '{candidate}'"
-                    );
+                    tracing::info!("[AnimeThemes] Resolved '{show_name}' via AniList id {id}");
                     break;
+                }
+            }
+
+            // Fall back to canonical title strings for shows whose external
+            // links AnimeThemes hasn't indexed.
+            if nodes.is_empty() {
+                for candidate in anilist_candidates(&matches) {
+                    nodes = self.fetch_nodes(&candidate).await?;
+                    if !nodes.is_empty() {
+                        tracing::info!(
+                            "[AnimeThemes] Resolved '{show_name}' via AniList as '{candidate}'"
+                        );
+                        break;
+                    }
                 }
             }
         }
@@ -338,9 +372,49 @@ impl AnimeThemesScraper {
         Ok(nodes)
     }
 
-    /// Canonical title candidates from an AniList fuzzy search. Best-effort:
+    /// AnimeThemes rows linked to one AniList id. Best-effort: a failed
+    /// lookup means "no bridge" and returns empty, so the fallbacks below
+    /// (other ids, then title strings) can still run.
+    async fn fetch_nodes_by_anilist_id(&self, id: i64) -> Result<Vec<GqlAnime>> {
+        let body = json!({ "query": EXT_SITE_QUERY, "variables": { "ids": [id] } });
+        let response = retry_with_backoff(
+            Config::MAX_RETRY_ATTEMPTS,
+            Config::RETRY_BACKOFF_FACTOR,
+            1000,
+            || async {
+                self.client
+                    .post(GRAPHQL_URL)
+                    .json(&body)
+                    .send()
+                    .await
+                    .context("Failed to send AniList-id bridge request to AnimeThemes")
+            },
+        )
+        .await?;
+
+        if !response.status().is_success() {
+            tracing::warn!(
+                "[AnimeThemes] external-site bridge returned status {}",
+                response.status()
+            );
+            return Ok(Vec::new());
+        }
+
+        let Ok(payload) = response.json::<ExtSiteResponse>().await else {
+            tracing::warn!("[AnimeThemes] external-site bridge response was not valid JSON");
+            return Ok(Vec::new());
+        };
+        let nodes = payload.data.map(|data| data.anime).unwrap_or_default();
+        tracing::info!(
+            "[AnimeThemes] external-site bridge found {} anime",
+            nodes.len()
+        );
+        Ok(nodes)
+    }
+
+    /// Fuzzy AniList matches (ids + titles) for the folder name. Best-effort:
     /// any failure yields an empty list, so resolution never blocks a lookup.
-    async fn resolve_via_anilist(&self, show_name: &str) -> Vec<String> {
+    async fn resolve_via_anilist(&self, show_name: &str) -> Vec<AniListMedia> {
         let body = json!({ "query": ANILIST_QUERY, "variables": { "search": show_name } });
         let response = retry_with_backoff(
             Config::MAX_RETRY_ATTEMPTS,
@@ -366,7 +440,7 @@ impl AnimeThemesScraper {
                 payload
                     .data
                     .and_then(|data| data.page)
-                    .map(|page| anilist_candidates(&page.media))
+                    .map(|page| page.media)
                     .unwrap_or_default()
             }
             Ok(response) => {
@@ -496,12 +570,14 @@ mod tests {
     fn anilist_candidates_orders_romaji_then_english_and_dedups() {
         let media = vec![
             AniListMedia {
+                id: Some(13161),
                 title: AniListTitle {
                     romaji: Some("ACCA: 13-ku Kansatsu-ka".into()),
                     english: Some("ACCA: 13-Territory Inspection Dept.".into()),
                 },
             },
             AniListMedia {
+                id: None,
                 title: AniListTitle {
                     romaji: Some("ACCA: 13-ku Kansatsu-ka".into()),
                     english: None,
@@ -520,7 +596,7 @@ mod tests {
     #[test]
     fn parses_anilist_payload_into_candidates() {
         let payload = r#"{"data":{"Page":{"media":[
-            {"title":{"romaji":"Kimi no Na wa.","english":"Your Name."}}
+            {"id":13161,"title":{"romaji":"Kimi no Na wa.","english":"Your Name."}}
         ]}}}"#;
         let response: AniListResponse = serde_json::from_str(payload).unwrap();
         let candidates = anilist_candidates(&response.data.unwrap().page.unwrap().media);
