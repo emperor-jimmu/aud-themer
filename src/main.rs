@@ -1,5 +1,3 @@
-use audio_theme_downloader::browser::BrowserPages;
-use audio_theme_downloader::browser::SharedBrowser;
 use audio_theme_downloader::fetcher::ThemePipeline;
 use audio_theme_downloader::orchestrator::{Orchestrator, OrchestratorConfig};
 use audio_theme_downloader::scrapers::ThemeScraper;
@@ -19,7 +17,7 @@ use tracing_subscriber::EnvFilter;
 /// Content mode for source selection
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum, Default)]
 pub enum ContentMode {
-    /// TV shows only (TelevisionTunes + YouTube)
+    /// TV shows only (TelevisionTunes + Archive.org + YouTube)
     Tv,
     /// Anime only (AnimeThemes + Archive.org + YouTube)
     Anime,
@@ -91,15 +89,8 @@ fn check_dependency(command: &str) -> bool {
         .unwrap_or(false)
 }
 
-/// Whether a mode drives any browser-backed scraper. Anime and YouTube-only
-/// modes use REST and subprocess sources, so the lazy `SharedBrowser` never
-/// launches Chrome and dependency checks should not mention it.
-fn mode_needs_browser(mode: ContentMode) -> bool {
-    matches!(mode, ContentMode::Tv | ContentMode::Both)
-}
-
 /// Validate all required external dependencies
-fn validate_dependencies(mode: ContentMode) -> Result<(), String> {
+fn validate_dependencies() -> Result<(), String> {
     let mut missing = Vec::new();
 
     if !check_dependency("ffmpeg") {
@@ -108,19 +99,6 @@ fn validate_dependencies(mode: ContentMode) -> Result<(), String> {
 
     if !check_dependency("yt-dlp") {
         missing.push("yt-dlp");
-    }
-
-    // Check for chromium (used by chromiumoxide)
-    // Note: chromiumoxide can download chromium automatically, so we just warn
-    if mode_needs_browser(mode)
-        && !check_dependency("chromium")
-        && !check_dependency("chromium-browser")
-        && !check_dependency("google-chrome")
-    {
-        eprintln!(
-            "{} Chromium not found in PATH. Browser automation will attempt to download it automatically.",
-            "Warning:".yellow()
-        );
     }
 
     if !missing.is_empty() {
@@ -139,10 +117,7 @@ fn init_logging(verbose: bool, log_dir: Option<PathBuf>) {
     // Verbose = debug, otherwise info-level logs to file (so we always capture useful info)
     let log_level = if verbose { "debug" } else { "info" };
 
-    // Filter out noisy chromiumoxide logs completely
-    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| {
-        EnvFilter::new(log_level).add_directive("chromiumoxide=off".parse().unwrap())
-    });
+    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(log_level));
 
     // Determine log directory
     let log_directory = if let Some(dir) = log_dir {
@@ -194,15 +169,13 @@ fn init_logging(verbose: bool, log_dir: Option<PathBuf>) {
 fn init_scrapers(
     mode: ContentMode,
     cookies_from_browser: Option<String>,
-    browser: SharedBrowser,
 ) -> Vec<Box<dyn ThemeScraper>> {
-    let pages = std::sync::Arc::new(browser) as std::sync::Arc<dyn BrowserPages>;
-
     match mode {
         ContentMode::Tv => {
-            // TV mode: TelevisionTunes + YouTube
+            // TV mode: TelevisionTunes + Archive.org + YouTube
             vec![
-                Box::new(TvTunesScraper::new(pages.clone())),
+                Box::new(TvTunesScraper::new()),
+                Box::new(ArchiveOrgScraper::new()),
                 Box::new(YouTubeScraper::with_cookies_from_browser(
                     cookies_from_browser,
                 )),
@@ -227,7 +200,7 @@ fn init_scrapers(
         ContentMode::Both => {
             // Both mode: all sources
             vec![
-                Box::new(TvTunesScraper::new(pages.clone())),
+                Box::new(TvTunesScraper::new()),
                 Box::new(AnimeThemesScraper::new()),
                 Box::new(ArchiveOrgScraper::new()),
                 Box::new(YouTubeScraper::with_cookies_from_browser(
@@ -250,7 +223,7 @@ async fn main() {
     }
 
     // Validate dependencies
-    if let Err(err) = validate_dependencies(args.mode) {
+    if let Err(err) = validate_dependencies() {
         eprintln!("{}", err.red());
         process::exit(1);
     }
@@ -304,8 +277,7 @@ async fn main() {
     } else {
         Some(args.cookies_from_browser)
     };
-    let shared_browser = SharedBrowser::new();
-    let scrapers = init_scrapers(args.mode, cookies.clone(), shared_browser.clone());
+    let scrapers = init_scrapers(args.mode, cookies.clone());
 
     // Create orchestrator with the real acquisition pipeline
     let pipeline = std::sync::Arc::new(ThemePipeline::new(cookies));
@@ -325,9 +297,6 @@ async fn main() {
                 results.success, results.skipped, results.failed
             );
 
-            // Clean up the shared browser instance
-            let _ = shared_browser.close().await;
-
             // Display elapsed time
             println!(
                 "\n{} Completed in {:.2}s",
@@ -343,9 +312,6 @@ async fn main() {
         Err(err) => {
             error!("Critical error: {}", err);
             eprintln!("\n{} {}", "Error:".red().bold(), err);
-
-            // Clean up the shared browser instance even on error
-            let _ = shared_browser.close().await;
 
             process::exit(1);
         }

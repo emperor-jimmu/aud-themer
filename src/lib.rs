@@ -1,4 +1,3 @@
-pub mod browser;
 pub mod config;
 pub mod fetcher;
 pub mod ffmpeg;

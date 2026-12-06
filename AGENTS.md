@@ -20,7 +20,6 @@ No Makefile, Taskfile, or justfile — plain `cargo` only.
 
 - `ffmpeg` — required
 - `yt-dlp` — required
-- `chromium` / `google-chrome` — optional; auto-downloaded to `.chromium/` if absent
 
 ## Architecture
 
@@ -32,7 +31,6 @@ src/
   lib.rs           # re-exports modules; validate_input_path()
   config.rs        # global constants (timeouts, size limits, bitrate)
   orchestrator.rs  # iterates scrapers in waterfall order; mode-agnostic
-  browser.rs       # BrowserPages seam: SharedBrowser renders pages to PageSnapshot data
   ffmpeg.rs        # FFmpeg subprocess: audio extraction → MP3 320kbps
   fetcher.rs       # ThemeFetcher seam: stream → temp → ffmpeg → size validate
   rate_limiter.rs  # 1–3 s random delay per source
@@ -43,7 +41,7 @@ src/
     mod.rs              # ThemeScraper trait (async_trait) + ScraperOutcome enum
     anime_themes.rs     # animethemes.moe GraphQL API + native-search/AniList bridge
     archive_org.rs      # archive.org title-scoped advancedsearch + sized metadata picks
-    tv_tunes.rs         # televisiontunes.com browser automation
+    tv_tunes.rs         # televisiontunes.com REST (playInBar-embedded mp3s)
     youtube.rs          # yt-dlp subprocess
 ```
 
@@ -55,7 +53,6 @@ src/
 - **Dry run is an orchestrator concern**: it never calls the fetcher; scrapers have no `dry_run` parameter.
 - **Search name is year-stripped only**: `ShowFolder.search_name` = trailing `(year)` / `{tvdb-…}` tags stripped from the raw folder name — spelling and punctuation (apostrophes, `!`) are preserved, because AniList full-text search and AnimeThemes' exact `titleLike` depend on them. `sanitize_for_subprocess` still guards yt-dlp arguments (argv passes without a shell, so `'`/`!` are safe there).
 - **Scraper waterfall order** is set in `main.rs::init_scrapers()` based on `--mode`; `Orchestrator` is mode-agnostic.
-- **`SharedBrowser` implements `browser::BrowserPages`**: `snapshot(url, selector)` returns a `PageSnapshot` (body text + absolute links); launch/lock/retry/render-wait and tab cleanup are internal. Browser scrapers take `Arc<dyn BrowserPages>` and are tested with a scripted adapter — no Chrome in tests. Call `browser.close().await` explicitly after processing.
 - **`sanitize_for_subprocess`** rejects shell metacharacters (`;|&\`<>$`), path traversal (`..`), and strings > 200 chars.
 - **File validation**: the fetcher enforces the 500 KB minimum **and the 20 MB maximum** (`MAX_THEME_FILE_BYTES`, checked from `Content-Length` before writing and re-checked mid-stream) on every HTTP download — archive.org items include whole-movie audio rips; a failing size means the source fails and the waterfall continues. Existing-theme scan accepts `.mp3`/`.flac`/`.wav`; YouTube results are capped at 10 minutes during search.
 - **Subprocess commands are values**: argv is built by pure builders (`ffmpeg::convert_args`, `youtube::ytdlp_search_args`, `fetcher::ytdlp_download_args`) and executed only via `subprocess::run_captured`; tests pin flags without spawning real tools. yt-dlp search is flat-playlist (listing only, no per-result player extraction) and bounded by `YT_SEARCH_TIMEOUT_SEC` (timeout = skip query, not abort).
