@@ -1,8 +1,5 @@
 use std::path::Path;
-use std::process::Stdio;
 use thiserror::Error;
-use tokio::process::Command;
-use tokio::time::{Duration, timeout};
 
 use crate::config::Config;
 
@@ -70,6 +67,22 @@ impl FfmpegErrorParser {
     }
 }
 
+/// The ffmpeg argv for an audio conversion, built as a pure value (testable).
+#[must_use]
+pub fn convert_args(input: &Path, output: &Path, bitrate: &str) -> Vec<String> {
+    vec![
+        "-i".into(),
+        input.display().to_string(),
+        "-vn".into(), // No video
+        "-acodec".into(),
+        Config::AUDIO_CODEC.into(),
+        "-b:a".into(),
+        bitrate.into(),
+        "-y".into(), // Overwrite output file
+        output.display().to_string(),
+    ]
+}
+
 /// Convert audio/video file to MP3 format using FFmpeg
 pub async fn convert_audio(input: &Path, output: &Path, bitrate: &str) -> Result<(), FfmpegError> {
     tracing::info!(
@@ -79,26 +92,15 @@ pub async fn convert_audio(input: &Path, output: &Path, bitrate: &str) -> Result
     );
     tracing::info!("[FFmpeg] Using bitrate: {}", bitrate);
 
-    let timeout_duration = Duration::from_secs(Config::FFMPEG_TIMEOUT_SEC);
-
-    let command_future = Command::new("ffmpeg")
-        .arg("-i")
-        .arg(input)
-        .arg("-vn") // No video
-        .arg("-acodec")
-        .arg(Config::AUDIO_CODEC)
-        .arg("-b:a")
-        .arg(bitrate)
-        .arg("-y") // Overwrite output file
-        .arg(output)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output();
-
-    let result = timeout(timeout_duration, command_future).await;
+    let result = crate::subprocess::run_captured(
+        "ffmpeg",
+        &convert_args(input, output, bitrate),
+        Some(Config::FFMPEG_TIMEOUT_SEC),
+    )
+    .await;
 
     match result {
-        Ok(Ok(output_result)) => {
+        Ok(output_result) => {
             if output_result.status.success() {
                 tracing::info!("[FFmpeg] Conversion successful");
                 Ok(())
@@ -117,61 +119,47 @@ pub async fn convert_audio(input: &Path, output: &Path, bitrate: &str) -> Result
                 })
             }
         }
-        Ok(Err(e)) => {
-            tracing::error!("[FFmpeg] Failed to execute: {}", e);
-            Err(FfmpegError {
-                error_type: FfmpegErrorType::Unknown,
-                message: format!("Failed to execute FFmpeg: {}", e),
-                stderr: String::new(),
-            })
-        }
-        Err(_) => {
-            tracing::error!(
-                "[FFmpeg] Operation timed out after {} seconds",
-                Config::FFMPEG_TIMEOUT_SEC
-            );
+        Err(crate::subprocess::RunError::Timeout { secs, .. }) => {
+            tracing::error!("[FFmpeg] Operation timed out after {} seconds", secs);
             Err(FfmpegError {
                 error_type: FfmpegErrorType::Timeout,
-                message: format!(
-                    "FFmpeg operation timed out after {} seconds",
-                    Config::FFMPEG_TIMEOUT_SEC
-                ),
+                message: format!("FFmpeg operation timed out after {secs} seconds"),
                 stderr: String::new(),
             })
         }
-    }
-}
-
-/// Get audio duration using ffprobe (async version to avoid blocking tokio runtime)
-pub async fn get_audio_duration(path: &Path) -> Option<String> {
-    let output = tokio::process::Command::new("ffprobe")
-        .arg("-v")
-        .arg("error")
-        .arg("-show_entries")
-        .arg("format=duration")
-        .arg("-of")
-        .arg("default=noprint_wrappers=1:nokey=1")
-        .arg(path)
-        .output()
-        .await
-        .ok()?;
-
-    if output.status.success() {
-        let duration_str = String::from_utf8_lossy(&output.stdout);
-        let duration_secs: f64 = duration_str.trim().parse().ok()?;
-
-        let minutes = (duration_secs / 60.0).floor() as u32;
-        let seconds = (duration_secs % 60.0).round() as u32;
-
-        Some(format!("{}:{:02}", minutes, seconds))
-    } else {
-        None
+        Err(err @ crate::subprocess::RunError::Spawn { .. }) => {
+            tracing::error!("[FFmpeg] Failed to execute: {}", err);
+            Err(FfmpegError {
+                error_type: FfmpegErrorType::Unknown,
+                message: err.to_string(),
+                stderr: String::new(),
+            })
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn convert_args_pins_the_flag_sequence() {
+        let args = convert_args(Path::new("in.webm"), Path::new("out.mp3"), "320k");
+        assert_eq!(
+            args,
+            vec![
+                "-i",
+                "in.webm",
+                "-vn",
+                "-acodec",
+                "libmp3lame",
+                "-b:a",
+                "320k",
+                "-y",
+                "out.mp3",
+            ]
+        );
+    }
 
     #[test]
     fn test_categorize_missing_codec() {

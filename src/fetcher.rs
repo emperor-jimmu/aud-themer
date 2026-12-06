@@ -3,17 +3,15 @@ use async_trait::async_trait;
 use futures::StreamExt;
 use reqwest::Client;
 use std::path::Path;
-use std::process::Stdio;
 use std::sync::LazyLock;
 use std::time::Duration;
 use tokio::fs;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::process::Command;
-use tokio::time::timeout;
 
 use crate::config::{Config, USER_AGENT};
 use crate::ffmpeg::convert_audio;
 use crate::scrapers::ThemeSource;
+use crate::subprocess::run_captured;
 use crate::utils::validate_file_size;
 
 fn build_client(timeout_sec: u64) -> Client {
@@ -134,35 +132,18 @@ impl ThemePipeline {
             .to_str()
             .ok_or_else(|| anyhow::anyhow!("Invalid output path: non-UTF-8 characters"))?;
 
-        let mut cmd = Command::new("yt-dlp");
-        cmd.arg("--extract-audio")
-            .arg("--audio-format")
-            .arg("mp3")
-            .arg("--audio-quality")
-            .arg("0") // Best quality
-            .arg("--output")
-            .arg(temp_str);
-
-        if let Some(browser) = &self.cookies_from_browser {
-            cmd.arg("--cookies-from-browser").arg(browser);
-        }
-
-        let result = timeout(
-            Duration::from_secs(Config::DOWNLOAD_TIMEOUT_SEC),
-            cmd.arg(&url)
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .output(),
-        )
-        .await
-        .context("yt-dlp download timed out")?
-        .context("Failed to execute yt-dlp for download")?;
+        let args = ytdlp_download_args(&url, temp_str, self.cookies_from_browser.as_deref());
+        let result = match run_captured("yt-dlp", &args, Some(Config::DOWNLOAD_TIMEOUT_SEC)).await {
+            Ok(result) => result,
+            Err(err) => {
+                remove_ytdlp_stems(&temp_path).await;
+                return Err(anyhow::Error::new(err).context("yt-dlp download failed"));
+            }
+        };
 
         if !result.status.success() {
             let stderr = String::from_utf8_lossy(&result.stderr);
-            remove_silently(&temp_path).await;
-            remove_silently(&temp_path.with_extension("mp3")).await;
-            remove_silently(&temp_path.with_extension("webm")).await;
+            remove_ytdlp_stems(&temp_path).await;
             anyhow::bail!("yt-dlp download failed: {stderr}");
         }
 
@@ -194,6 +175,37 @@ impl ThemePipeline {
             .map(|metadata| metadata.len())
             .unwrap_or(0);
         validate_output(output_path, size).await
+    }
+}
+
+/// The yt-dlp argv for an audio download, built as a pure value (testable).
+#[must_use]
+pub fn ytdlp_download_args(
+    video_url: &str,
+    out_stem: &str,
+    cookies_browser: Option<&str>,
+) -> Vec<String> {
+    let mut args = vec![
+        "--extract-audio".to_string(),
+        "--audio-format".into(),
+        "mp3".into(),
+        "--audio-quality".into(),
+        "0".into(), // Best quality
+        "--output".into(),
+        out_stem.into(),
+    ];
+    if let Some(browser) = cookies_browser {
+        args.push("--cookies-from-browser".into());
+        args.push(browser.into());
+    }
+    args.push(video_url.into());
+    args
+}
+
+/// Remove every stem-extension yt-dlp may have left behind.
+async fn remove_ytdlp_stems(stem: &Path) {
+    for ext in ["ytmp3", "mp3", "webm"] {
+        remove_silently(&stem.with_extension(ext)).await;
     }
 }
 
@@ -260,5 +272,40 @@ impl ThemeFetcher for ThemePipeline {
             Some(err) => Err(err.context("All theme sources for this show failed")),
             None => anyhow::bail!("No theme sources to fetch"),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn download_args_pin_the_flags() {
+        let args = ytdlp_download_args(
+            "https://www.youtube.com/watch?v=abc",
+            "C:\\themes\\theme.ytmp3",
+            Some("chrome"),
+        );
+        assert_eq!(
+            args,
+            vec![
+                "--extract-audio",
+                "--audio-format",
+                "mp3",
+                "--audio-quality",
+                "0",
+                "--output",
+                "C:\\themes\\theme.ytmp3",
+                "--cookies-from-browser",
+                "chrome",
+                "https://www.youtube.com/watch?v=abc",
+            ]
+        );
+    }
+
+    #[test]
+    fn download_args_omit_cookies_when_unset() {
+        let args = ytdlp_download_args("https://youtu.be/x", "out", None);
+        assert!(!args.iter().any(|a| a.contains("cookies")));
     }
 }

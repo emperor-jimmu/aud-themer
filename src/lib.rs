@@ -6,6 +6,7 @@ pub mod orchestrator;
 pub mod rate_limiter;
 pub mod retry;
 pub mod scrapers;
+pub mod subprocess;
 pub mod utils;
 
 use std::path::Path;

@@ -37,6 +37,7 @@ src/
   fetcher.rs       # ThemeFetcher seam: stream → temp → ffmpeg → size validate
   rate_limiter.rs  # 1–3 s random delay per source
   retry.rs         # exponential backoff, max 3 attempts, factor 2.0
+  subprocess.rs    # run_captured(): the only place external binaries spawn
   utils.rs         # strip_year_from_show_name, sanitize_for_subprocess, validate_file_size
   scrapers/
     mod.rs              # ThemeScraper trait (async_trait) + ScraperOutcome enum
@@ -57,6 +58,7 @@ src/
 - **`SharedBrowser`** is a single chromiumoxide instance cloned across scrapers. Call `browser.close().await` explicitly after processing.
 - **`sanitize_for_subprocess`** rejects shell metacharacters (`;|&\`<>$`), path traversal (`..`), and strings > 200 chars.
 - **File validation**: the fetcher enforces the 500 KB minimum on every download (failing sources the waterfall continues past); existing-theme scan accepts `.mp3`/`.flac`/`.wav`; YouTube results are capped at 10 minutes during search.
+- **Subprocess commands are values**: argv is built by pure builders (`ffmpeg::convert_args`, `youtube::ytdlp_search_args`, `fetcher::ytdlp_download_args`) and executed only via `subprocess::run_captured`; tests pin flags without spawning real tools. yt-dlp search is bounded by `DOWNLOAD_TIMEOUT_SEC` (timeout = skip query, not abort).
 - **Rate limiter is per-source-name** — each scraper has its own independent delay.
 
 ## Tests

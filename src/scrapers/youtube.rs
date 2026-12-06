@@ -1,11 +1,44 @@
 use anyhow::{Context, Result};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
-use tokio::process::Command;
 
 use super::{ThemeScraper, ThemeSource};
 use crate::config::Config;
+use crate::subprocess::{RunError, run_captured};
 use crate::utils::sanitize_for_subprocess;
+
+/// The yt-dlp argv for a metadata search, built as a pure value (testable).
+#[must_use]
+pub fn ytdlp_search_args(safe_query: &str, cookies_browser: Option<&str>) -> Vec<String> {
+    let mut args = vec![
+        "--dump-json".to_string(),
+        "--skip-download".into(),
+        "--default-search".into(),
+        "ytsearch1".into(),
+    ];
+    if let Some(browser) = cookies_browser {
+        args.push("--cookies-from-browser".into());
+        args.push(browser.into());
+    }
+    args.push(safe_query.into());
+    args
+}
+
+/// Bail message when stderr shows a DPAPI-locked cookie store.
+///
+/// Chrome encrypts its cookie DB with Windows DPAPI and locks it while
+/// running; no other query can succeed, so the source must fail loudly.
+/// See https://github.com/yt-dlp/yt-dlp/issues/10927
+#[must_use]
+pub fn dpapi_fatal_message(stderr: &str) -> Option<String> {
+    stderr.contains("Failed to decrypt with DPAPI").then(|| {
+        "yt-dlp cannot decrypt Chrome cookies (DPAPI error). \
+         Close Chrome and retry, or use --cookies-from-browser edge/firefox, \
+         or disable cookies with --no-cookies. \
+         See https://github.com/yt-dlp/yt-dlp/issues/10927"
+            .to_string()
+    })
+}
 
 #[derive(Debug, Deserialize, Serialize)]
 struct VideoInfo {
@@ -63,35 +96,27 @@ impl YouTubeScraper {
             sanitize_for_subprocess(query, 200).context("Failed to sanitize search query")?;
 
         // Use yt-dlp to search and get video info
-        let mut cmd = Command::new("yt-dlp");
-        cmd.arg("--dump-json")
-            .arg("--skip-download")
-            .arg("--default-search")
-            .arg("ytsearch1");
-
-        if let Some(ref browser) = self.cookies_from_browser {
-            cmd.arg("--cookies-from-browser").arg(browser);
-        }
-
-        let output = cmd
-            .arg(&safe_query)
-            .output()
-            .await
-            .context("Failed to execute yt-dlp")?;
+        let args = ytdlp_search_args(&safe_query, self.cookies_from_browser.as_deref());
+        let output = match run_captured("yt-dlp", &args, Some(Config::DOWNLOAD_TIMEOUT_SEC)).await {
+            Ok(output) => output,
+            // A stalled search is skipped like any other failed query; only a
+            // missing binary is fatal enough to abort the whole source.
+            Err(RunError::Timeout { secs, .. }) => {
+                tracing::warn!(
+                    "[YouTube] Search timed out after {secs}s for query: {}",
+                    query
+                );
+                return Ok(None);
+            }
+            Err(err) => return Err(err).context("Failed to execute yt-dlp"),
+        };
 
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
             tracing::warn!("[YouTube] Search failed: {}", stderr);
 
-            // DPAPI decryption failure — Chrome cookies are locked (Chrome may be running).
-            // Retrying other queries won't help, so bail early with a clear message.
-            if stderr.contains("Failed to decrypt with DPAPI") {
-                anyhow::bail!(
-                    "yt-dlp cannot decrypt Chrome cookies (DPAPI error). \
-                    Close Chrome and retry, or use --cookies-from-browser edge/firefox, \
-                    or disable cookies with --no-cookies. \
-                    See https://github.com/yt-dlp/yt-dlp/issues/10927"
-                );
+            if let Some(message) = dpapi_fatal_message(&stderr) {
+                anyhow::bail!("{message}");
             }
 
             return Ok(None);
@@ -170,5 +195,41 @@ impl ThemeScraper for YouTubeScraper {
 
     fn source_name(&self) -> &'static str {
         "YouTube"
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn search_args_pin_the_flags() {
+        let args = ytdlp_search_args("sunny theme song", Some("chrome"));
+        assert_eq!(
+            args,
+            vec![
+                "--dump-json",
+                "--skip-download",
+                "--default-search",
+                "ytsearch1",
+                "--cookies-from-browser",
+                "chrome",
+                "sunny theme song",
+            ]
+        );
+    }
+
+    #[test]
+    fn search_args_omit_cookies_when_unset() {
+        let args = ytdlp_search_args("q", None);
+        assert!(!args.iter().any(|a| a.contains("cookies")));
+    }
+
+    #[test]
+    fn dpapi_detected_from_real_stderr() {
+        let stderr = "ERROR: Unable to extract: Failed to decrypt with DPAPI. See https://...";
+        let message = dpapi_fatal_message(stderr).expect("DPAPI must be classified fatal");
+        assert!(message.contains("Close Chrome"));
+        assert!(dpapi_fatal_message("ERROR: HTTP Error 404: Not Found").is_none());
     }
 }
