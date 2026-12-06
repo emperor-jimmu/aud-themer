@@ -1,3 +1,4 @@
+use audio_theme_downloader::browser::BrowserPages;
 use audio_theme_downloader::browser::SharedBrowser;
 use audio_theme_downloader::fetcher::ThemePipeline;
 use audio_theme_downloader::orchestrator::{Orchestrator, OrchestratorConfig};
@@ -185,14 +186,15 @@ fn init_logging(verbose: bool, log_dir: Option<PathBuf>) {
 fn init_scrapers(
     mode: ContentMode,
     cookies_from_browser: Option<String>,
-) -> (Vec<Box<dyn ThemeScraper>>, Vec<SharedBrowser>) {
-    let shared_browser = SharedBrowser::new();
+    browser: SharedBrowser,
+) -> Vec<Box<dyn ThemeScraper>> {
+    let pages = std::sync::Arc::new(browser) as std::sync::Arc<dyn BrowserPages>;
 
-    let scrapers: Vec<Box<dyn ThemeScraper>> = match mode {
+    match mode {
         ContentMode::Tv => {
             // TV mode: TelevisionTunes + YouTube
             vec![
-                Box::new(TvTunesScraper::new(shared_browser.clone())),
+                Box::new(TvTunesScraper::new(pages.clone())),
                 Box::new(YouTubeScraper::with_cookies_from_browser(
                     cookies_from_browser,
                 )),
@@ -201,7 +203,7 @@ fn init_scrapers(
         ContentMode::Anime => {
             // Anime mode: Themes.moe + AnimeThemes + YouTube
             vec![
-                Box::new(ThemesMoeScraper::new(shared_browser.clone())),
+                Box::new(ThemesMoeScraper::new(pages.clone())),
                 Box::new(AnimeThemesScraper::new()),
                 Box::new(YouTubeScraper::with_cookies_from_browser(
                     cookies_from_browser,
@@ -217,19 +219,15 @@ fn init_scrapers(
         ContentMode::Both => {
             // Both mode: All sources
             vec![
-                Box::new(TvTunesScraper::new(shared_browser.clone())),
-                Box::new(ThemesMoeScraper::new(shared_browser.clone())),
+                Box::new(TvTunesScraper::new(pages.clone())),
+                Box::new(ThemesMoeScraper::new(pages.clone())),
                 Box::new(AnimeThemesScraper::new()),
                 Box::new(YouTubeScraper::with_cookies_from_browser(
                     cookies_from_browser,
                 )),
             ]
         }
-    };
-
-    // Return scrapers and browser instances for cleanup
-    let browsers = vec![shared_browser];
-    (scrapers, browsers)
+    }
 }
 
 #[tokio::main]
@@ -298,7 +296,8 @@ async fn main() {
     } else {
         Some(args.cookies_from_browser)
     };
-    let (scrapers, browsers) = init_scrapers(args.mode, cookies.clone());
+    let shared_browser = SharedBrowser::new();
+    let scrapers = init_scrapers(args.mode, cookies.clone(), shared_browser.clone());
 
     // Create orchestrator with the real acquisition pipeline
     let pipeline = std::sync::Arc::new(ThemePipeline::new(cookies));
@@ -318,10 +317,8 @@ async fn main() {
                 results.success, results.skipped, results.failed
             );
 
-            // Clean up browser instances
-            for browser in browsers {
-                let _ = browser.close().await;
-            }
+            // Clean up the shared browser instance
+            let _ = shared_browser.close().await;
 
             // Display elapsed time
             println!(
@@ -339,10 +336,8 @@ async fn main() {
             error!("Critical error: {}", err);
             eprintln!("\n{} {}", "Error:".red().bold(), err);
 
-            // Clean up browser instances even on error
-            for browser in browsers {
-                let _ = browser.close().await;
-            }
+            // Clean up the shared browser instance even on error
+            let _ = shared_browser.close().await;
 
             process::exit(1);
         }

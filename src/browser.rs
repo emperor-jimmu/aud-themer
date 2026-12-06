@@ -1,10 +1,60 @@
 use anyhow::{Context, Result};
+use async_trait::async_trait;
 use chromiumoxide::browser::{Browser, BrowserConfig};
 use chromiumoxide::fetcher::{BrowserFetcher, BrowserFetcherOptions};
 use futures::StreamExt;
 use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::sync::Mutex;
+
+use crate::config::Config;
+use crate::retry::retry_with_backoff;
+
+/// A rendered page reduced to the plain data scrapers need (card 4).
+#[derive(Debug, Clone, Default)]
+pub struct PageSnapshot {
+    /// Visible text of the page body
+    pub body_text: String,
+    /// Links matching the requested selector, with absolute hrefs
+    pub links: Vec<PageLink>,
+}
+
+/// One link found on a rendered page.
+#[derive(Debug, Clone)]
+pub struct PageLink {
+    pub text: String,
+    pub href: String,
+}
+
+/// The browser seam: hands out page data, never chromiumoxide handles.
+/// `SharedBrowser` is the real adapter; tests script snapshots directly.
+#[async_trait]
+pub trait BrowserPages: Send + Sync {
+    /// Navigate to `url`, wait for client-side rendering, and collect the
+    /// links matching `link_selector` plus the visible body text.
+    async fn snapshot(&self, url: &str, link_selector: &str) -> Result<PageSnapshot>;
+}
+
+/// Resolve a possibly-relative href against the page URL.
+fn resolve_href(page_url: &str, href: &str) -> String {
+    if href.starts_with("http://") || href.starts_with("https://") {
+        return href.to_string();
+    }
+    let Some(scheme_end) = page_url.find("://") else {
+        return href.to_string();
+    };
+    let rest_start = scheme_end + 3;
+    let origin_end = page_url[rest_start..]
+        .find('/')
+        .map(|i| rest_start + i)
+        .unwrap_or(page_url.len());
+    let origin = &page_url[..origin_end];
+    if href.starts_with('/') {
+        format!("{origin}{href}")
+    } else {
+        format!("{origin}/{href}")
+    }
+}
 
 /// Shared browser instance for all chromiumoxide-based scrapers.
 /// Avoids port conflicts from launching multiple Chrome processes.
@@ -37,8 +87,9 @@ impl SharedBrowser {
         }
     }
 
-    /// Get a reference to the browser, launching it if needed
-    pub async fn get(&self) -> Result<Arc<Mutex<Option<Browser>>>> {
+    /// Get a reference to the browser, launching it if needed.
+    /// Private: callers cross the `BrowserPages` seam instead.
+    async fn get(&self) -> Result<Arc<Mutex<Option<Browser>>>> {
         let mut guard = self.browser.lock().await;
 
         if guard.is_none() {
@@ -310,5 +361,98 @@ impl SharedBrowser {
 impl Default for SharedBrowser {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[async_trait]
+impl BrowserPages for SharedBrowser {
+    async fn snapshot(&self, url: &str, link_selector: &str) -> Result<PageSnapshot> {
+        let browser_arc = self.get().await?;
+        let browser_guard = browser_arc.lock().await;
+        let browser = browser_guard
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("Browser was closed unexpectedly"))?;
+
+        let page = retry_with_backoff(
+            Config::MAX_RETRY_ATTEMPTS,
+            Config::RETRY_BACKOFF_FACTOR,
+            1000,
+            || async {
+                browser
+                    .new_page("about:blank")
+                    .await
+                    .context("Failed to create new page")
+            },
+        )
+        .await?;
+
+        page.goto(url)
+            .await
+            .context("Failed to navigate")?
+            .wait_for_navigation()
+            .await
+            .context("Failed to wait for navigation")?;
+
+        // Give client-side rendering a moment (was a per-scraper sleep(2s))
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+
+        let body_text = page
+            .evaluate_expression("document.body.innerText")
+            .await
+            .ok()
+            .and_then(|eval| eval.value().and_then(|v| v.as_str()).map(str::to_string))
+            .unwrap_or_default();
+
+        let mut links = Vec::new();
+        for element in page.find_elements(link_selector).await.unwrap_or_default() {
+            if let Some(href) = element.attribute("href").await.ok().flatten() {
+                let text = element
+                    .inner_text()
+                    .await
+                    .ok()
+                    .flatten()
+                    .unwrap_or_default();
+                links.push(PageLink {
+                    text,
+                    href: resolve_href(url, &href),
+                });
+            }
+        }
+
+        // Search pages were previously leaked as open tabs; release each one.
+        let _ = page.close().await;
+        Ok(PageSnapshot { body_text, links })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::resolve_href;
+
+    #[test]
+    fn absolute_href_passes_through() {
+        assert_eq!(
+            resolve_href("https://themes.moe/list/search/x", "https://cdn.moe/a.webm"),
+            "https://cdn.moe/a.webm"
+        );
+    }
+
+    #[test]
+    fn root_relative_href_gets_page_origin() {
+        assert_eq!(
+            resolve_href(
+                "https://www.televisiontunes.com/search.php?q=Sunny",
+                "/Sung-At-You.mp3"
+            ),
+            "https://www.televisiontunes.com/Sung-At-You.mp3"
+        );
+    }
+
+    #[test]
+    fn bare_relative_href_joins_origin() {
+        assert_eq!(
+            resolve_href("https://example.com/a/b.html", "c/d.mp3"),
+            "https://example.com/c/d.mp3"
+        );
     }
 }
