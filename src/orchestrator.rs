@@ -2,10 +2,7 @@ use crate::config::Config;
 use crate::fetcher::{ThemeFetcher, ThemePipeline};
 use crate::rate_limiter::RateLimiter;
 use crate::scrapers::ThemeScraper;
-use crate::utils::{
-    get_file_size_formatted, sanitize_show_name_for_search, strip_year_from_show_name,
-    validate_show_name,
-};
+use crate::utils::{get_file_size_formatted, strip_year_from_show_name, validate_show_name};
 use anyhow::Result;
 use colored::Colorize;
 use std::fs;
@@ -213,7 +210,7 @@ impl Orchestrator {
                 continue;
             }
 
-            let search_name = sanitize_show_name_for_search(&strip_year_from_show_name(&name));
+            let search_name = strip_year_from_show_name(&name);
             tracing::debug!("Found show folder: {} (search: {})", name, search_name);
 
             show_folders.push(ShowFolder {

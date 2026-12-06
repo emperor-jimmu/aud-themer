@@ -120,14 +120,6 @@ pub fn validate_output_path(path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Remove characters that hurt search accuracy (exclamation marks, apostrophes)
-///
-/// For example, "It's Always Sunny!" becomes "Its Always Sunny"
-#[must_use]
-pub fn sanitize_show_name_for_search(name: &str) -> String {
-    name.chars().filter(|c| *c != '!' && *c != '\'').collect()
-}
-
 /// Strip trailing year and id-tag suffixes from a show name
 /// (e.g., "The Simpsons (1989)" -> "The Simpsons",
 /// "91 Days (2016) {tvdb-309530}" -> "91 Days")

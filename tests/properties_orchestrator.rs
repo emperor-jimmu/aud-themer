@@ -394,9 +394,11 @@ async fn test_dry_run_mode() {
     assert!(!show_folder.join("theme-music").exists());
 }
 
-// The search name handed to scrapers is year-stripped and sanitized once
+// The search name handed to scrapers is year-stripped only: punctuation is
+// preserved because AniList full-text search and AnimeThemes' titleLike
+// degrade when apostrophes/exclamation marks are dropped ("Heros" case).
 #[tokio::test]
-async fn test_search_name_is_sanitized_centrally() {
+async fn test_search_name_keeps_punctuation() {
     let temp_dir = TempDir::new().unwrap();
     fs::create_dir(temp_dir.path().join("It's a Show! (2008)")).unwrap();
 
@@ -426,5 +428,5 @@ async fn test_search_name_is_sanitized_centrally() {
         .await
         .unwrap();
 
-    assert_eq!(*seen.lock().unwrap(), "Its a Show");
+    assert_eq!(*seen.lock().unwrap(), "It's a Show!");
 }

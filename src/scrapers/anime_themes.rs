@@ -282,6 +282,9 @@ impl AnimeThemesScraper {
         // all title fields) and bridge the match into AnimeThemes.
         if nodes.is_empty() {
             let matches = self.resolve_via_anilist(show_name).await;
+            if matches.is_empty() {
+                tracing::info!("[AnimeThemes] AniList found no matches for: {show_name}");
+            }
 
             // Bridge by AniList id, one id at a time in AniList's relevance
             // order: its top hit is the series, while batching every id would
