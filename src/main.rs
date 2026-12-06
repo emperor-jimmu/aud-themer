@@ -4,6 +4,8 @@ use audio_theme_downloader::fetcher::ThemePipeline;
 use audio_theme_downloader::orchestrator::{Orchestrator, OrchestratorConfig};
 use audio_theme_downloader::scrapers::ThemeScraper;
 use audio_theme_downloader::scrapers::anime_themes::AnimeThemesScraper;
+use audio_theme_downloader::scrapers::archive_org::ArchiveOrgScraper;
+use audio_theme_downloader::scrapers::khinsider::KhinsiderScraper;
 use audio_theme_downloader::scrapers::themes_moe::ThemesMoeScraper;
 use audio_theme_downloader::scrapers::tv_tunes::TvTunesScraper;
 use audio_theme_downloader::scrapers::youtube::YouTubeScraper;
@@ -201,10 +203,12 @@ fn init_scrapers(
             ]
         }
         ContentMode::Anime => {
-            // Anime mode: Themes.moe + AnimeThemes + YouTube
+            // Anime mode: Themes.moe + AnimeThemes + Archive.org + Khinsider + YouTube
             vec![
                 Box::new(ThemesMoeScraper::new(pages.clone())),
                 Box::new(AnimeThemesScraper::new()),
+                Box::new(ArchiveOrgScraper::new()),
+                Box::new(KhinsiderScraper::new(pages.clone())),
                 Box::new(YouTubeScraper::with_cookies_from_browser(
                     cookies_from_browser,
                 )),
@@ -217,11 +221,13 @@ fn init_scrapers(
             ))]
         }
         ContentMode::Both => {
-            // Both mode: All sources
+            // Both mode: all sources
             vec![
                 Box::new(TvTunesScraper::new(pages.clone())),
                 Box::new(ThemesMoeScraper::new(pages.clone())),
                 Box::new(AnimeThemesScraper::new()),
+                Box::new(ArchiveOrgScraper::new()),
+                Box::new(KhinsiderScraper::new(pages.clone())),
                 Box::new(YouTubeScraper::with_cookies_from_browser(
                     cookies_from_browser,
                 )),
