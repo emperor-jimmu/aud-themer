@@ -18,6 +18,7 @@ proptest! {
             .iter()
             .map(|name| Anime {
                 name: name.clone(),
+                english: None,
                 anime_themes: vec![],
             })
             .collect();
@@ -48,7 +49,7 @@ proptest! {
     }
 
     #[test]
-    fn prop_best_match_returns_some_for_nonempty_list(
+    fn prop_best_match_selected_iff_over_similarity_floor(
         anime_names in prop::collection::vec(
             "[a-zA-Z0-9 ]{3,20}",
             1..10
@@ -59,12 +60,24 @@ proptest! {
             .iter()
             .map(|name| Anime {
                 name: name.clone(),
+                english: None,
                 anime_themes: vec![],
             })
             .collect();
 
+        let best_score = anime_list
+            .iter()
+            .map(|anime| {
+                strsim::jaro_winkler(&anime.name.to_lowercase(), &query.to_lowercase())
+            })
+            .fold(0.0, f64::max);
+
         let result = AnimeThemesScraper::select_best_match(&anime_list, &query);
-        prop_assert!(result.is_some(), "Should return Some for non-empty list");
+        if best_score >= AnimeThemesScraper::MIN_MATCH_SIMILARITY {
+            prop_assert!(result.is_some(), "a candidate over the floor must be picked");
+        } else {
+            prop_assert!(result.is_none(), "no candidate over the floor must be picked");
+        }
     }
 
     #[test]

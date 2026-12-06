@@ -15,10 +15,14 @@ use crate::retry::retry_with_backoff;
 // Content-Type + User-Agent headers (supplied by `api_client`).
 const GRAPHQL_URL: &str = "https://rs.animethemes.moe/graphql";
 
-// AnimeThemes' `titleLike` matches only the full indexed (romaji) title, so an
-// English/localized or differently punctuated folder name misses. AniList
-// searches every title field and returns the canonical spellings, which we
-// retry through `titleLike` as a best-effort fallback.
+// `titleLike` matches only the exact indexed (romaji) title, so localized or
+// misspaced folder names miss. Resolution then falls back, in order of trust:
+// AnimeThemes' own search box first (matches titles + synonyms, hits in
+// relevance order - it resolves "FateZero" -> "Fate/Zero")...
+const NATIVE_SEARCH_QUERY: &str = "query($q: String!) { search(search: $q, first: 5, page: 1) { anime { data { title { romaji english } themes { slug type entries { videos { nodes { link audio { link } } } } } } } } }";
+
+// ...then AniList, which bridges titles AnimeThemes has no text match for:
+// it searches every title field, and AnimeThemes links rows to AniList ids.
 const ANILIST_URL: &str = "https://graphql.anilist.co";
 const ANILIST_QUERY: &str = "query($search: String!){ Page(perPage: 3){ media(search: $search, type: ANIME){ id title{ romaji english } } } }";
 
@@ -38,6 +42,7 @@ const SEARCH_QUERY: &str = "query($title: String!) { animeConnection(pagination:
 #[derive(Debug, Deserialize, Serialize, Clone)]
 pub struct Anime {
     pub name: String,
+    pub english: Option<String>,
     pub anime_themes: Vec<AnimeTheme>,
 }
 
@@ -92,7 +97,6 @@ struct GqlAnime {
 #[derive(Debug, Deserialize)]
 struct GqlTitle {
     romaji: String,
-    #[allow(dead_code)]
     english: Option<String>,
 }
 
@@ -166,6 +170,26 @@ struct ExtSiteData {
     anime: Vec<GqlAnime>,
 }
 
+#[derive(Debug, Deserialize)]
+struct NativeSearchResponse {
+    data: Option<NativeSearchData>,
+}
+
+#[derive(Debug, Deserialize)]
+struct NativeSearchData {
+    search: Option<NativeSearchHits>,
+}
+
+#[derive(Debug, Deserialize)]
+struct NativeSearchHits {
+    anime: Option<NativeSearchAnime>,
+}
+
+#[derive(Debug, Deserialize)]
+struct NativeSearchAnime {
+    data: Vec<GqlAnime>,
+}
+
 /// Candidate titles to retry through AnimeThemes: romaji before english for
 /// each result, deduped. AniList sorts its fuzzy results best-match first.
 fn anilist_candidates(media: &[AniListMedia]) -> Vec<String> {
@@ -186,6 +210,7 @@ fn anilist_candidates(media: &[AniListMedia]) -> Vec<String> {
 fn into_anime(node: GqlAnime) -> Anime {
     Anime {
         name: node.title.romaji,
+        english: node.title.english,
         anime_themes: node
             .themes
             .into_iter()
@@ -227,21 +252,30 @@ impl AnimeThemesScraper {
         }
     }
 
-    /// Select the best matching anime from search results
+    /// Measured on real pairs: correct picks score >= 0.79, junk fuzzy hits
+    /// (Pokemon XY&Z for "Nonexistent Show Xyz") cluster around 0.59-0.65.
+    /// 0.75 sits in the gap; a borderline miss just falls to the next source.
+    pub const MIN_MATCH_SIMILARITY: f64 = 0.75;
+
+    /// Select the best matching anime from search results, comparing the
+    /// query against both the romaji and english titles (the stored "main"
+    /// title is not always the one folder names resemble).
     #[must_use]
     pub fn select_best_match<'a>(anime_list: &'a [Anime], query: &str) -> Option<&'a Anime> {
-        if anime_list.is_empty() {
-            return None;
-        }
-
         let query_lower = query.to_lowercase();
-        anime_list.iter().max_by(|a, b| {
-            let score_a = strsim::jaro_winkler(&a.name.to_lowercase(), &query_lower);
-            let score_b = strsim::jaro_winkler(&b.name.to_lowercase(), &query_lower);
-            score_a
-                .partial_cmp(&score_b)
-                .unwrap_or(std::cmp::Ordering::Equal)
-        })
+        let score = |anime: &Anime| {
+            let romaji = strsim::jaro_winkler(&anime.name.to_lowercase(), &query_lower);
+            let english = anime
+                .english
+                .as_ref()
+                .map(|english| strsim::jaro_winkler(&english.to_lowercase(), &query_lower))
+                .unwrap_or_default();
+            romaji.max(english)
+        };
+        anime_list
+            .iter()
+            .filter(|anime| score(anime) >= Self::MIN_MATCH_SIMILARITY)
+            .max_by(|a, b| score(a).total_cmp(&score(b)))
     }
 
     /// Select the best theme based on priority: OP1 > OP > first available
@@ -280,6 +314,13 @@ impl AnimeThemesScraper {
         // A miss usually means an English/localized or differently punctuated
         // variant of the title AnimeThemes indexes. Ask AniList (which searches
         // all title fields) and bridge the match into AnimeThemes.
+        if nodes.is_empty() {
+            // AnimeThemes' own search matches synonyms and spelling drift;
+            // its hits join the scorer below rather than being taken blindly
+            // (the Prisma☆Illya movie outranks the 2013 series in relevance).
+            nodes = self.native_search(show_name).await?;
+        }
+
         if nodes.is_empty() {
             let matches = self.resolve_via_anilist(show_name).await;
             if matches.is_empty() {
@@ -372,6 +413,47 @@ impl AnimeThemesScraper {
             .map(|connection| connection.nodes)
             .unwrap_or_default();
         tracing::info!("[AnimeThemes] Found {} anime results", nodes.len());
+        Ok(nodes)
+    }
+
+    /// AnimeThemes' fuzzy search (titles + synonyms), hits in relevance
+    /// order. Empty list on miss or non-success; network errors propagate.
+    async fn native_search(&self, query: &str) -> Result<Vec<GqlAnime>> {
+        let body = json!({ "query": NATIVE_SEARCH_QUERY, "variables": { "q": query } });
+        let response = retry_with_backoff(
+            Config::MAX_RETRY_ATTEMPTS,
+            Config::RETRY_BACKOFF_FACTOR,
+            1000,
+            || async {
+                self.client
+                    .post(GRAPHQL_URL)
+                    .json(&body)
+                    .send()
+                    .await
+                    .context("Failed to send native search request to AnimeThemes")
+            },
+        )
+        .await?;
+
+        if !response.status().is_success() {
+            tracing::warn!(
+                "[AnimeThemes] native search returned status {}",
+                response.status()
+            );
+            return Ok(Vec::new());
+        }
+
+        let Ok(payload) = response.json::<NativeSearchResponse>().await else {
+            tracing::warn!("[AnimeThemes] native search response was not valid JSON");
+            return Ok(Vec::new());
+        };
+        let nodes = payload
+            .data
+            .and_then(|data| data.search)
+            .and_then(|search| search.anime)
+            .map(|anime| anime.data)
+            .unwrap_or_default();
+        tracing::info!("[AnimeThemes] native search returned {} hits", nodes.len());
         Ok(nodes)
     }
 
@@ -567,6 +649,61 @@ mod tests {
             .map(|connection| connection.nodes)
             .unwrap_or_default();
         assert!(nodes.is_empty());
+    }
+
+    #[test]
+    fn english_aware_scoring_picks_series_over_season_two() {
+        let s1 = Anime {
+            name: "Shin no Nakama ja Nai to Yuusha no Party wo Oidasareta node".into(),
+            english: Some("Banished from the Hero's Party, I Decided to Live a Quiet Life".into()),
+            anime_themes: vec![],
+        };
+        let mut s2 = s1.clone();
+        s2.name.push_str(" 2nd");
+        s2.english = s2.english.map(|e| format!("{e} Season 2"));
+        let candidates = vec![s2.clone(), s1.clone()];
+        // Romaji is identical; only the english titles separate them.
+        let best = AnimeThemesScraper::select_best_match(
+            &candidates,
+            "Banished From the Hero's Party, I Decided To Live a Quiet Life",
+        )
+        .unwrap();
+        assert_eq!(best.name, s1.name);
+    }
+
+    #[test]
+    fn unrelated_fuzzy_hit_is_rejected() {
+        let hit = Anime {
+            name: "Pokemon XY&Z".into(),
+            english: None,
+            anime_themes: vec![],
+        };
+        assert!(
+            AnimeThemesScraper::select_best_match(&[hit], "Nonexistent Show Xyz").is_none(),
+            "a junk folder name must not download an unrelated theme"
+        );
+    }
+
+    #[test]
+    fn parses_native_search_payload_into_nodes() {
+        // Trimmed live `FateZero` response (2026-12): hits in relevance order.
+        let payload = r#"{"data":{"search":{"anime":{"data":[
+            {"title":{"romaji":"Fate/Zero","english":null},"themes":[
+                {"slug":"OP1","type":"OP","entries":[
+                    {"videos":{"nodes":[{"link":"https://v.animethemes.moe/FateZero-OP1.webm",
+                      "audio":{"link":"https://a.animethemes.moe/FateZero-OP1.ogg"}}]}}]}]
+            }]}}}}"#;
+        let response: NativeSearchResponse = serde_json::from_str(payload).unwrap();
+        let nodes = response.data.unwrap().search.unwrap().anime.unwrap().data;
+        assert_eq!(nodes.len(), 1);
+        let anime = into_anime(nodes.into_iter().next().unwrap());
+        assert_eq!(anime.name, "Fate/Zero");
+        let theme = AnimeThemesScraper::select_best_theme(&anime.anime_themes).unwrap();
+        assert_eq!(theme.slug, "OP1");
+        assert_eq!(
+            AnimeThemesScraper::extract_video_url(theme).as_deref(),
+            Some("https://a.animethemes.moe/FateZero-OP1.ogg")
+        );
     }
 
     #[test]

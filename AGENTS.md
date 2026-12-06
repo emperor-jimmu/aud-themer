@@ -41,7 +41,7 @@ src/
   utils.rs         # strip_year_from_show_name, sanitize_for_subprocess, validate_file_size
   scrapers/
     mod.rs              # ThemeScraper trait (async_trait) + ScraperOutcome enum
-    anime_themes.rs     # animethemes.moe GraphQL API + AniList id/synonym bridge
+    anime_themes.rs     # animethemes.moe GraphQL API + native-search/AniList bridge
     archive_org.rs      # archive.org advancedsearch + metadata JSON API
     tv_tunes.rs         # televisiontunes.com browser automation
     youtube.rs          # yt-dlp subprocess
