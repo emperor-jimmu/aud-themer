@@ -2,23 +2,30 @@ use anyhow::{Context, Result};
 use async_trait::async_trait;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 
 use super::{ThemeScraper, ThemeSource};
 use crate::config::Config;
 use crate::fetcher::api_client;
 use crate::retry::retry_with_backoff;
 
-const API_BASE_URL: &str = "https://api.animethemes.moe";
+// The JSON:API host (api.animethemes.moe) is deprecated, slated for removal,
+// and sits behind a Cloudflare bot challenge that answers non-browser clients
+// with 503. The supported interface is this GraphQL endpoint, which needs
+// Content-Type + User-Agent headers (supplied by `api_client`).
+const GRAPHQL_URL: &str = "https://rs.animethemes.moe/graphql";
 
-#[derive(Debug, Deserialize, Serialize, Clone)]
-struct AnimeThemesResponse {
-    anime: Vec<Anime>,
-}
+/// GraphQL document for a title search. Relations (`themes`, `entries`) are
+/// plain lists; `videos` is a connection and needs the custom `nodes` wrap.
+/// Audio-only links are requested alongside videos: the fetcher converts to
+/// MP3 anyway, so skipping the video payload saves most of the download.
+const SEARCH_QUERY: &str = "query($title: String!) { animeConnection(pagination: {first: 5}, filter: {titleLike: $title}) { nodes { title { romaji english } themes { slug type entries { videos { nodes { link audio { link } } } } } } } }";
+
+// --- domain types (waterfall output, used by property tests) ---
 
 #[derive(Debug, Deserialize, Serialize, Clone)]
 pub struct Anime {
     pub name: String,
-    #[serde(rename = "animethemes")]
     pub anime_themes: Vec<AnimeTheme>,
 }
 
@@ -27,7 +34,6 @@ pub struct AnimeTheme {
     #[serde(rename = "type")]
     pub theme_type: String,
     pub slug: String,
-    #[serde(rename = "animethemeentries")]
     pub entries: Vec<ThemeEntry>,
 }
 
@@ -39,6 +45,103 @@ pub struct ThemeEntry {
 #[derive(Debug, Deserialize, Serialize, Clone)]
 pub struct Video {
     pub link: String,
+}
+
+// --- GraphQL wire types ---
+
+#[derive(Debug, Deserialize)]
+struct GqlResponse {
+    data: Option<GqlData>,
+    errors: Option<Vec<GqlError>>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GqlError {
+    message: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct GqlData {
+    #[serde(rename = "animeConnection")]
+    connection: Option<GqlAnimeConnection>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GqlAnimeConnection {
+    nodes: Vec<GqlAnime>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GqlAnime {
+    title: GqlTitle,
+    themes: Vec<GqlTheme>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GqlTitle {
+    romaji: String,
+    #[allow(dead_code)]
+    english: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GqlTheme {
+    #[serde(rename = "type")]
+    kind: String,
+    slug: String,
+    entries: Vec<GqlEntry>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GqlEntry {
+    videos: GqlVideoConnection,
+}
+
+#[derive(Debug, Deserialize)]
+struct GqlVideoConnection {
+    nodes: Vec<GqlVideo>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GqlVideo {
+    link: String,
+    audio: Option<GqlAudio>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GqlAudio {
+    link: String,
+}
+
+fn into_anime(node: GqlAnime) -> Anime {
+    Anime {
+        name: node.title.romaji,
+        anime_themes: node
+            .themes
+            .into_iter()
+            .map(|theme| AnimeTheme {
+                theme_type: theme.kind,
+                slug: theme.slug,
+                entries: theme
+                    .entries
+                    .into_iter()
+                    .map(|entry| ThemeEntry {
+                        videos: entry
+                            .videos
+                            .nodes
+                            .into_iter()
+                            .map(|video| Video {
+                                link: match video.audio {
+                                    Some(audio) => audio.link,
+                                    None => video.link,
+                                },
+                            })
+                            .collect(),
+                    })
+                    .collect(),
+            })
+            .collect(),
+    }
 }
 
 pub struct AnimeThemesScraper {
@@ -102,44 +205,51 @@ impl AnimeThemesScraper {
     }
 
     async fn search_anime(&self, show_name: &str) -> Result<Option<Anime>> {
-        let url = format!(
-            "{}/anime?filter[name]={}&include=animethemes.animethemeentries.videos",
-            API_BASE_URL,
-            urlencoding::encode(show_name)
-        );
+        tracing::info!("[AnimeThemes] GraphQL search for: {}", show_name);
 
-        tracing::info!("[AnimeThemes] API request: {}", url);
-
+        let body = json!({ "query": SEARCH_QUERY, "variables": { "title": show_name } });
         let response = retry_with_backoff(
             Config::MAX_RETRY_ATTEMPTS,
             Config::RETRY_BACKOFF_FACTOR,
             1000,
             || async {
                 self.client
-                    .get(&url)
+                    .post(GRAPHQL_URL)
+                    .json(&body)
                     .send()
                     .await
-                    .context("Failed to send request to AnimeThemes API")
+                    .context("Failed to send request to AnimeThemes GraphQL API")
             },
         )
         .await?;
 
         let status = response.status();
-        tracing::info!("[AnimeThemes] API response status: {}", status);
-
         if !status.is_success() {
             tracing::warn!("[AnimeThemes] API returned non-success status: {}", status);
             return Ok(None);
         }
 
-        let data: AnimeThemesResponse = response
+        let payload: GqlResponse = response
             .json()
             .await
             .context("Failed to parse AnimeThemes API response")?;
 
-        tracing::info!("[AnimeThemes] Found {} anime results", data.anime.len());
+        if let Some(errors) = &payload.errors {
+            for error in errors {
+                tracing::warn!("[AnimeThemes] GraphQL error: {}", error.message);
+            }
+        }
 
-        let best_match = Self::select_best_match(&data.anime, show_name);
+        let nodes = payload
+            .data
+            .and_then(|data| data.connection)
+            .map(|connection| connection.nodes)
+            .unwrap_or_default();
+
+        tracing::info!("[AnimeThemes] Found {} anime results", nodes.len());
+
+        let anime: Vec<Anime> = nodes.into_iter().map(into_anime).collect();
+        let best_match = Self::select_best_match(&anime, show_name);
 
         if let Some(anime) = best_match {
             tracing::info!(
@@ -200,5 +310,66 @@ impl ThemeScraper for AnimeThemesScraper {
 
     fn source_name(&self) -> &'static str {
         "AnimeThemes"
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_real_graphql_payload_preferring_audio_link() {
+        // Trimmed capture of a live `91 Days` response (2026-12).
+        let payload = r#"{
+            "data": {"animeConnection": {"nodes": [{
+                "title": {"romaji": "91 Days", "english": null},
+                "themes": [
+                    {"slug": "ED1", "type": "ED", "entries": [
+                        {"videos": {"nodes": [
+                            {"link": "https://v.animethemes.moe/91Days-ED1.webm",
+                             "audio": {"link": "https://a.animethemes.moe/91Days-ED1.ogg"}}
+                        ]}}
+                    ]},
+                    {"slug": "OP1", "type": "OP", "entries": [
+                        {"videos": {"nodes": [
+                            {"link": "https://v.animethemes.moe/91Days-OP1.webm",
+                             "audio": {"link": "https://a.animethemes.moe/91Days-OP1.ogg"}}
+                        ]}}
+                    ]}
+                ]
+            }]}}
+        }"#;
+        let response: GqlResponse = serde_json::from_str(payload).unwrap();
+        let anime: Vec<Anime> = response
+            .data
+            .unwrap()
+            .connection
+            .unwrap()
+            .nodes
+            .into_iter()
+            .map(into_anime)
+            .collect();
+
+        let best = AnimeThemesScraper::select_best_match(&anime, "91 Days").unwrap();
+        assert_eq!(best.name, "91 Days");
+
+        let theme = AnimeThemesScraper::select_best_theme(&best.anime_themes).unwrap();
+        assert_eq!(theme.slug, "OP1");
+        assert_eq!(
+            AnimeThemesScraper::extract_video_url(theme).as_deref(),
+            Some("https://a.animethemes.moe/91Days-OP1.ogg")
+        );
+    }
+
+    #[test]
+    fn graphql_error_response_is_no_results() {
+        let payload = r#"{"data": null, "errors": [{"message": "boom"}]}"#;
+        let response: GqlResponse = serde_json::from_str(payload).unwrap();
+        let nodes = response
+            .data
+            .and_then(|data| data.connection)
+            .map(|connection| connection.nodes)
+            .unwrap_or_default();
+        assert!(nodes.is_empty());
     }
 }
