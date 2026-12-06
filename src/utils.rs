@@ -4,8 +4,10 @@ use std::fs;
 use std::path::Path;
 use std::sync::LazyLock;
 
-static YEAR_REGEX: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"\s*\(\d{4}\)\s*$").expect("Failed to compile year regex"));
+static TRAILING_META_REGEX: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?:\s*\(\d{4}\)|\s*\{[^}]+\})+\s*$")
+        .expect("Failed to compile trailing-metadata regex")
+});
 
 /// Sanitize a filename by removing or replacing invalid characters
 #[must_use]
@@ -126,11 +128,13 @@ pub fn sanitize_show_name_for_search(name: &str) -> String {
     name.chars().filter(|c| *c != '!' && *c != '\'').collect()
 }
 
-/// Strip year suffix from show name (e.g., "The Simpsons (1989)" -> "The Simpsons")
+/// Strip trailing year and id-tag suffixes from a show name
+/// (e.g., "The Simpsons (1989)" -> "The Simpsons",
+/// "91 Days (2016) {tvdb-309530}" -> "91 Days")
 #[must_use]
 pub fn strip_year_from_show_name(name: &str) -> String {
-    // Match pattern like " (YYYY)" at the end of the string
-    YEAR_REGEX.replace(name, "").trim().to_string()
+    // Match trailing "(YYYY)" and/or "{tvdb-...}" style tags
+    TRAILING_META_REGEX.replace(name, "").trim().to_string()
 }
 
 #[cfg(test)]
@@ -223,5 +227,14 @@ mod tests {
             "Show (2020) Extra"
         );
         assert_eq!(strip_year_from_show_name("Show (1999)  "), "Show");
+        assert_eq!(
+            strip_year_from_show_name("91 Days (2016) {tvdb-309530}"),
+            "91 Days"
+        );
+        assert_eq!(strip_year_from_show_name("Show {tvdb-123}"), "Show");
+        assert_eq!(
+            strip_year_from_show_name("Show (2020) Extra {tvdb-1}"),
+            "Show (2020) Extra"
+        );
     }
 }

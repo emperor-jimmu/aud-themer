@@ -53,7 +53,7 @@ src/
 - **`Cargo.lock` is gitignored** — unusual for a binary crate; no reproducible lockfile.
 - **`ThemeScraper` finders only** (ADR-0001 in `docs/adr/`): `find_theme()` returns a priority-ordered `Vec<ThemeSource>` (`Http { url, referer }` | `YouTube { video_id }`); empty = not found (waterfall continues), `Err` = search failed (waterfall also continues). Acquisition is the separate `fetcher::ThemeFetcher` seam — `ThemePipeline` is the real adapter, tests use a fake.
 - **Dry run is an orchestrator concern**: it never calls the fetcher; scrapers have no `dry_run` parameter.
-- **Search name is sanitized once**: `ShowFolder.search_name` = year-stripped + char-sanitized before any scraper sees it; `sanitize_for_subprocess` still guards yt-dlp arguments.
+- **Search name is sanitized once**: `ShowFolder.search_name` = trailing `(year)` / `{tvdb-…}` tags stripped + char-sanitized before any scraper sees it; `sanitize_for_subprocess` still guards yt-dlp arguments.
 - **Scraper waterfall order** is set in `main.rs::init_scrapers()` based on `--mode`; `Orchestrator` is mode-agnostic.
 - **`SharedBrowser` implements `browser::BrowserPages`**: `snapshot(url, selector)` returns a `PageSnapshot` (body text + absolute links); launch/lock/retry/render-wait and tab cleanup are internal. Browser scrapers take `Arc<dyn BrowserPages>` and are tested with a scripted adapter — no Chrome in tests. Call `browser.close().await` explicitly after processing.
 - **`sanitize_for_subprocess`** rejects shell metacharacters (`;|&\`<>$`), path traversal (`..`), and strings > 200 chars.

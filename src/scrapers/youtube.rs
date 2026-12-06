@@ -45,6 +45,20 @@ struct VideoInfo {
     duration: Option<f64>,
     title: Option<String>,
     id: Option<String>,
+    #[serde(default, rename = "type")]
+    kind: Option<String>,
+}
+
+/// Pick the first per-video document from `--dump-json` stdout.
+///
+/// A search is a playlist to yt-dlp: it prints one JSON line per video, then a
+/// trailing `"type":"playlist"` object; a zero-hit search prints only the
+/// playlist (or nothing). Returns `None` when no video document exists.
+fn parse_video_json(stdout: &str) -> Option<VideoInfo> {
+    stdout
+        .lines()
+        .filter_map(|line| serde_json::from_str::<VideoInfo>(line).ok())
+        .find(|v| v.kind.as_deref() != Some("playlist") && v.id.is_some())
 }
 
 #[derive(Default)]
@@ -124,9 +138,11 @@ impl YouTubeScraper {
 
         let stdout = String::from_utf8_lossy(&output.stdout);
 
-        // Parse JSON output
-        let video_info: VideoInfo =
-            serde_json::from_str(&stdout).context("Failed to parse yt-dlp JSON output")?;
+        // yt-dlp -j emits multiple JSON documents for a search; take the video.
+        let Some(video_info) = parse_video_json(&stdout) else {
+            tracing::warn!("[YouTube] No video in yt-dlp output for query: {}", query);
+            return Ok(None);
+        };
 
         if let Some(ref title) = video_info.title {
             tracing::info!("[YouTube] Found video: {}", title);
@@ -231,5 +247,27 @@ mod tests {
         let message = dpapi_fatal_message(stderr).expect("DPAPI must be classified fatal");
         assert!(message.contains("Close Chrome"));
         assert!(dpapi_fatal_message("ERROR: HTTP Error 404: Not Found").is_none());
+    }
+
+    #[test]
+    fn parses_video_line_over_trailing_playlist() {
+        let video = r#"{"type":"video","id":"jkd__a6WmS4","title":"91 Days OP","duration":92.5}"#;
+        let playlist =
+            r#"{"type":"playlist","id":"1:91 days theme song","title":"search","entries":null}"#;
+        let info = parse_video_json(&format!("{video}\n{playlist}\n"))
+            .expect("video document must be picked");
+        assert_eq!(info.id.as_deref(), Some("jkd__a6WmS4"));
+        assert_eq!(info.duration, Some(92.5));
+    }
+
+    #[test]
+    fn playlist_only_output_is_no_results() {
+        let playlist = r#"{"type":"playlist","id":"1:query","entries":null}"#;
+        assert!(parse_video_json(&format!("{playlist}\n")).is_none());
+    }
+
+    #[test]
+    fn empty_output_is_no_results() {
+        assert!(parse_video_json("").is_none());
     }
 }
