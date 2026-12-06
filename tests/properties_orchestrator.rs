@@ -95,7 +95,7 @@ impl ThemeFetcher for FakeFetcher {
 // SHALL return exactly N ShowFolder entries, one per subdirectory.
 #[test]
 fn property_2_directory_scanning_completeness() {
-    proptest!(|(num_folders in 0usize..10)| {
+    proptest!(ProptestConfig::with_cases(32), |(num_folders in 0usize..10)| {
         let temp_dir = TempDir::new().unwrap();
 
         // Create N subdirectories

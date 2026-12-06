@@ -42,6 +42,7 @@ src/
     anime_themes.rs     # animethemes.moe GraphQL API + native-search/AniList bridge
     archive_org.rs      # archive.org title-scoped advancedsearch + sized metadata picks
     tv_tunes.rs         # televisiontunes.com REST (playInBar-embedded mp3s)
+    wikimedia_commons.rs # commons.wikimedia.org MediaWiki generator search
     youtube.rs          # yt-dlp subprocess
 ```
 
@@ -55,7 +56,8 @@ src/
 - **Scraper waterfall order** is set in `main.rs::init_scrapers()` based on `--mode`; `Orchestrator` is mode-agnostic.
 - **`sanitize_for_subprocess`** rejects shell metacharacters (`;|&\`<>$`), path traversal (`..`), and strings > 200 chars.
 - **File validation**: the fetcher enforces the 500 KB minimum **and the 20 MB maximum** (`MAX_THEME_FILE_BYTES`, checked from `Content-Length` before writing and re-checked mid-stream) on every HTTP download — archive.org items include whole-movie audio rips; a failing size means the source fails and the waterfall continues. Existing-theme scan accepts `.mp3`/`.flac`/`.wav`; YouTube results are capped at 10 minutes during search.
-- **Subprocess commands are values**: argv is built by pure builders (`ffmpeg::convert_args`, `youtube::ytdlp_search_args`, `fetcher::ytdlp_download_args`) and executed only via `subprocess::run_captured`; tests pin flags without spawning real tools. yt-dlp search is flat-playlist (listing only, no per-result player extraction) and bounded by `YT_SEARCH_TIMEOUT_SEC` (timeout = skip query, not abort).
+- **YouTube solver failures are fatal to the source**: if yt-dlp reports `n challenge solving failed` / `Only images are available` (broken or stale JS-solver environment), the fetcher aborts YouTube after the first candidate with an update hint instead of retrying every candidate.
+- **Subprocess commands are values**: argv is built by pure builders (`ffmpeg::convert_args`, `youtube::ytdlp_search_args`, `fetcher::ytdlp_download_args`) and executed only via `subprocess::run_captured`, which **kills and reaps the child when its timeout elapses** (a cancelled output-collect alone would orphan it). yt-dlp search hits the plain `/results?search_query=` URL with `--flat-playlist` (listing only, no per-result player extraction; the `ytsearch:` prefix endpoint is bot-throttled and silently zero-hit), bounded by `YT_SEARCH_TIMEOUT_SEC` (timeout = skip query, not abort).
 - **Rate limiter is per-source-name** — each scraper has its own independent delay.
 
 ## Tests

@@ -29,16 +29,28 @@ pub async fn run_captured(
     args: &[String],
     timeout_secs: Option<u64>,
 ) -> Result<Output, RunError> {
-    let future = Command::new(bin).args(args).output();
+    // Spawn-and-own rather than awaiting `output()`: a cancelled output()
+    // future abandons the child, which keeps running (and holding pipes)
+    // to its natural end. `kill_on_drop` makes the timeout's cancellation
+    // actually terminate and reap the process.
+    let child = Command::new(bin)
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|source| RunError::Spawn {
+            bin: bin.to_string(),
+            source,
+        })?;
 
     let output = match timeout_secs {
-        Some(secs) => timeout(Duration::from_secs(secs), future)
+        Some(secs) => timeout(Duration::from_secs(secs), child.wait_with_output())
             .await
             .map_err(|_| RunError::Timeout {
                 bin: bin.to_string(),
                 secs,
             })?,
-        None => future.await,
+        None => child.wait_with_output().await,
     }
     .map_err(|source| RunError::Spawn {
         bin: bin.to_string(),

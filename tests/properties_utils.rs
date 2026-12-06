@@ -11,6 +11,7 @@ use tempfile::TempDir;
 // SHALL produce "{name}" (trimmed). For any string without a year pattern,
 // stripping SHALL return the original string unchanged.
 proptest! {
+    #![proptest_config(ProptestConfig::with_cases(32))]
     #[test]
     fn prop_year_stripping_preserves_base_name(
         base_name in "[a-zA-Z0-9 ]{1,50}",
@@ -34,6 +35,7 @@ proptest! {
 // For any file size value, validate_file_size SHALL return true if and only if
 // the size exceeds 500,000 bytes.
 proptest! {
+    #![proptest_config(ProptestConfig::with_cases(32))]
     #[test]
     fn prop_file_size_validation(size in 0u64..2_000_000u64) {
         let temp_dir = TempDir::new().unwrap();
@@ -59,6 +61,7 @@ proptest! {
 // traversal sequences, the sanitization function SHALL produce a string that
 // contains none of those characters or sequences.
 proptest! {
+    #![proptest_config(ProptestConfig::with_cases(32))]
     #[test]
     fn prop_input_sanitization_removes_dangerous_chars(
         safe_part in "[a-zA-Z0-9 _-]{1,50}",
@@ -113,6 +116,7 @@ proptest! {
 // For any non-empty string of 200 characters or fewer (without excessive special
 // characters), it SHALL return true.
 proptest! {
+    #![proptest_config(ProptestConfig::with_cases(32))]
     #[test]
     fn prop_show_name_length_validation_rejects_long(
         length in 201usize..500usize

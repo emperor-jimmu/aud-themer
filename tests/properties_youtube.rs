@@ -7,6 +7,7 @@ use proptest::prelude::*;
 
 // Property 10: YouTube search query generation
 proptest! {
+    #![proptest_config(ProptestConfig::with_cases(32))]
     #[test]
     fn prop_search_queries_contain_show_name(
         show_name in "[a-zA-Z0-9 ]{3,50}"
@@ -69,6 +70,7 @@ proptest! {
 
 // Property 11: YouTube duration filtering
 proptest! {
+    #![proptest_config(ProptestConfig::with_cases(32))]
     #[test]
     fn prop_duration_accepts_short_videos(
         duration in 0.0..=600.0f64

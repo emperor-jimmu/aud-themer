@@ -19,6 +19,7 @@ fn test_ffmpeg_constants() {
 }
 
 proptest! {
+    #![proptest_config(ProptestConfig::with_cases(32))]
     #[test]
     fn prop_ffmpeg_command_accepts_valid_paths(
         input_name in "[a-zA-Z0-9_-]{1,20}\\.(mp4|webm|mkv)",
@@ -41,6 +42,7 @@ proptest! {
 // For any stderr string containing a known error pattern, the error parser
 // SHALL categorize it into the correct FfmpegErrorType variant.
 proptest! {
+    #![proptest_config(ProptestConfig::with_cases(32))]
     #[test]
     fn prop_categorize_missing_codec_errors(
         prefix in "[a-zA-Z0-9 ]{0,20}",

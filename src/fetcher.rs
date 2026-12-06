@@ -38,6 +38,23 @@ fn progress_line(downloaded: u64, total: Option<u64>) -> String {
     }
 }
 
+/// yt-dlp's JS challenge solver is broken (stale release or no working JS
+/// runtime): every YouTube candidate fails identically, so the fetcher
+/// gives up on the source after the first occurrence instead of burning
+/// another retry per remaining candidate.
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "yt-dlp cannot solve YouTube's JS challenge. Update yt-dlp (`yt-dlp -U` \
+     or `winget upgrade --id yt-dlp.yt-dlp`): releases from 2026.11.23 fix \
+     the November 2026 YouTube player changes. See https://github.com/yt-dlp/yt-dlp/wiki/EJS"
+)]
+pub struct ChallengeSolverUnavailable;
+
+#[must_use]
+fn has_challenge_solver_failure(stderr: &str) -> bool {
+    stderr.contains("n challenge solving failed") || stderr.contains("Only images are available")
+}
+
 fn build_client(timeout_sec: u64) -> Client {
     Client::builder()
         .connect_timeout(Duration::from_secs(Config::DEFAULT_TIMEOUT_SEC))
@@ -196,6 +213,9 @@ impl ThemePipeline {
         if !result.status.success() {
             let stderr = String::from_utf8_lossy(&result.stderr);
             remove_ytdlp_stems(&temp_path).await;
+            if has_challenge_solver_failure(&stderr) {
+                return Err(ChallengeSolverUnavailable.into());
+            }
             anyhow::bail!("yt-dlp download failed: {stderr}");
         }
 
@@ -207,6 +227,12 @@ impl ThemePipeline {
         } else if webm_path.exists() {
             webm_path
         } else {
+            // Some yt-dlp builds exit 0 with no output when the challenge
+            // solver failed; classify the same way as a failed exit.
+            let stderr = String::from_utf8_lossy(&result.stderr);
+            if has_challenge_solver_failure(&stderr) {
+                return Err(ChallengeSolverUnavailable.into());
+            }
             anyhow::bail!("yt-dlp produced no audio file");
         };
 
@@ -315,6 +341,9 @@ impl ThemeFetcher for ThemePipeline {
                 Ok(()) => return Ok(()),
                 Err(err) => {
                     tracing::warn!("[Fetcher] {source:?} failed: {err:#}");
+                    if err.downcast_ref::<ChallengeSolverUnavailable>().is_some() {
+                        return Err(err);
+                    }
                     last_error = Some(err);
                 }
             }
@@ -359,6 +388,20 @@ mod tests {
     fn download_args_omit_cookies_when_unset() {
         let args = ytdlp_download_args("https://youtu.be/x", "out", None);
         assert!(!args.iter().any(|a| a.contains("cookies")));
+    }
+
+    #[test]
+    fn solver_failure_detected_from_real_stderr() {
+        // Trimmed live yt-dlp stderr (2026-12, November player breakage).
+        let stderr = "WARNING: [youtube] D0aZW94x5HM: n challenge solving failed: \
+                      Some formats may be missing. Ensure you have a supported \
+                      JavaScript runtime ... WARNING: Only images are available \
+                      for download. ERROR: Requested format is not available";
+        assert!(has_challenge_solver_failure(stderr));
+        assert!(
+            !has_challenge_solver_failure("ERROR: yt-dlp download failed: video unavailable"),
+            "an ordinary download error must still allow other candidates"
+        );
     }
 
     #[test]

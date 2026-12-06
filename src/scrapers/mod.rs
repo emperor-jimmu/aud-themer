@@ -3,6 +3,7 @@ use async_trait::async_trait;
 pub mod anime_themes;
 pub mod archive_org;
 pub mod tv_tunes;
+pub mod wikimedia_commons;
 pub mod youtube;
 
 /// A description of where one copy of a theme can be acquired,

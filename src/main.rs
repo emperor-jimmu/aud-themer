@@ -4,6 +4,7 @@ use audio_theme_downloader::scrapers::ThemeScraper;
 use audio_theme_downloader::scrapers::anime_themes::AnimeThemesScraper;
 use audio_theme_downloader::scrapers::archive_org::ArchiveOrgScraper;
 use audio_theme_downloader::scrapers::tv_tunes::TvTunesScraper;
+use audio_theme_downloader::scrapers::wikimedia_commons::WikimediaCommonsScraper;
 use audio_theme_downloader::scrapers::youtube::YouTubeScraper;
 use audio_theme_downloader::validate_input_path;
 use clap::Parser;
@@ -17,7 +18,7 @@ use tracing_subscriber::EnvFilter;
 /// Content mode for source selection
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum, Default)]
 pub enum ContentMode {
-    /// TV shows only (TelevisionTunes + Archive.org + YouTube)
+    /// TV shows only (TelevisionTunes + Archive.org + Wikimedia Commons + YouTube)
     Tv,
     /// Anime only (AnimeThemes + Archive.org + YouTube)
     Anime,
@@ -172,10 +173,11 @@ fn init_scrapers(
 ) -> Vec<Box<dyn ThemeScraper>> {
     match mode {
         ContentMode::Tv => {
-            // TV mode: TelevisionTunes + Archive.org + YouTube
+            // TV mode: TelevisionTunes + Archive.org + Wikimedia Commons + YouTube
             vec![
                 Box::new(TvTunesScraper::new()),
                 Box::new(ArchiveOrgScraper::new()),
+                Box::new(WikimediaCommonsScraper::new()),
                 Box::new(YouTubeScraper::with_cookies_from_browser(
                     cookies_from_browser,
                 )),
@@ -203,6 +205,7 @@ fn init_scrapers(
                 Box::new(TvTunesScraper::new()),
                 Box::new(AnimeThemesScraper::new()),
                 Box::new(ArchiveOrgScraper::new()),
+                Box::new(WikimediaCommonsScraper::new()),
                 Box::new(YouTubeScraper::with_cookies_from_browser(
                     cookies_from_browser,
                 )),

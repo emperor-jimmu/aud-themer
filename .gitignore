@@ -23,3 +23,7 @@ theme-music/
 temp_*.webm
 *.log
 .chromium/
+
+# Agent/e2e scratch artifacts
+/tmp-*/
+/.tmp-*/

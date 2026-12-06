@@ -8,24 +8,26 @@ use crate::subprocess::{RunError, run_captured};
 use crate::utils::sanitize_for_subprocess;
 
 /// The yt-dlp argv for a metadata search, built as a pure value (testable).
-/// `--flat-playlist` makes yt-dlp list search results only instead of fully
-/// extracting each hit (signature/n-challenge resolution), which is both
-/// ~10x faster and immune to broken JS-extraction environments. Flat search
-/// entries still carry id/title/duration - everything the scraper needs.
+/// Searches the plain results URL, not the `ytsearch:`/`--default-search`
+/// prefix: that endpoint is bot-throttled and can silently return zero hits
+/// for queries that the results page answers with hundreds (live, 2026-12).
+/// Flat-playlist keeps it listing-only — no per-result player extraction —
+/// and the search UI's entries carry id/title/duration, all we need.
 #[must_use]
 pub fn ytdlp_search_args(safe_query: &str, cookies_browser: Option<&str>) -> Vec<String> {
     let mut args = vec![
         "--dump-json".to_string(),
         "--skip-download".into(),
         "--flat-playlist".into(),
-        "--default-search".into(),
-        "ytsearch1".into(),
     ];
     if let Some(browser) = cookies_browser {
         args.push("--cookies-from-browser".into());
         args.push(browser.into());
     }
-    args.push(safe_query.into());
+    args.push(format!(
+        "https://www.youtube.com/results?search_query={}",
+        urlencoding::encode(safe_query)
+    ));
     args
 }
 
@@ -71,6 +73,15 @@ pub struct YouTubeScraper {
     cookies_from_browser: Option<String>,
 }
 
+/// Per-query search result: a video, an answered-but-empty search, or a
+/// timed-out one. The caller counts timeouts: a fully throttled network
+/// should cost two probes, not six.
+enum SearchOutcome {
+    Found(VideoInfo),
+    Empty,
+    TimedOut,
+}
+
 impl YouTubeScraper {
     /// Create a new `YouTubeScraper` instance
     #[must_use]
@@ -107,7 +118,7 @@ impl YouTubeScraper {
         duration_secs <= Config::MAX_VIDEO_DURATION_SEC as f64
     }
 
-    async fn search_youtube(&self, query: &str) -> Result<Option<VideoInfo>> {
+    async fn search_youtube(&self, query: &str) -> Result<SearchOutcome> {
         tracing::info!("[YouTube] Searching for: {}", query);
 
         // Sanitize query for subprocess
@@ -119,14 +130,14 @@ impl YouTubeScraper {
         let output = match run_captured("yt-dlp", &args, Some(Config::YT_SEARCH_TIMEOUT_SEC)).await
         {
             Ok(output) => output,
-            // A stalled search is skipped like any other failed query; only a
-            // missing binary is fatal enough to abort the whole source.
+            // A stalled search is counted by the caller; only a missing
+            // binary is fatal enough to abort the whole source.
             Err(RunError::Timeout { secs, .. }) => {
                 tracing::warn!(
                     "[YouTube] Search timed out after {secs}s for query: {}",
                     query
                 );
-                return Ok(None);
+                return Ok(SearchOutcome::TimedOut);
             }
             Err(err) => return Err(err).context("Failed to execute yt-dlp"),
         };
@@ -139,7 +150,7 @@ impl YouTubeScraper {
                 anyhow::bail!("{message}");
             }
 
-            return Ok(None);
+            return Ok(SearchOutcome::Empty);
         }
 
         let stdout = String::from_utf8_lossy(&output.stdout);
@@ -147,17 +158,17 @@ impl YouTubeScraper {
         // yt-dlp -j emits multiple JSON documents for a search; take the video.
         let Some(video_info) = parse_video_json(&stdout) else {
             tracing::warn!("[YouTube] No video in yt-dlp output for query: {}", query);
-            return Ok(None);
+            return Ok(SearchOutcome::Empty);
         };
 
-        if let Some(ref title) = video_info.title {
+        if let Some(title) = &video_info.title {
             tracing::info!("[YouTube] Found video: {}", title);
         }
         if let Some(duration) = video_info.duration {
             tracing::info!("[YouTube] Video duration: {:.1}s", duration);
         }
 
-        Ok(Some(video_info))
+        Ok(SearchOutcome::Found(video_info))
     }
 }
 
@@ -172,6 +183,8 @@ impl ThemeScraper for YouTubeScraper {
         // Collect every acceptable candidate (ADR-0001): the fetcher tries them
         // in order, replacing the old interleaved search/download fallback.
         let mut sources = Vec::new();
+        let mut seen_ids = std::collections::HashSet::new();
+        let mut timeouts = 0u32;
 
         for (idx, query) in queries.iter().enumerate() {
             tracing::info!(
@@ -182,9 +195,22 @@ impl ThemeScraper for YouTubeScraper {
             );
 
             // Search for video
-            let Some(video_info) = self.search_youtube(query).await? else {
-                tracing::info!("[YouTube] No results for query: {}", query);
-                continue;
+            let video_info = match self.search_youtube(query).await? {
+                SearchOutcome::Found(info) => info,
+                SearchOutcome::Empty => {
+                    tracing::info!("[YouTube] No results for query: {}", query);
+                    continue;
+                }
+                SearchOutcome::TimedOut => {
+                    timeouts += 1;
+                    if timeouts >= 2 {
+                        tracing::warn!(
+                            "[YouTube] {timeouts} searches timed out; stopping the query ladder"
+                        );
+                        break;
+                    }
+                    continue;
+                }
             };
 
             // Check duration
@@ -205,7 +231,18 @@ impl ThemeScraper for YouTubeScraper {
                 continue;
             };
 
-            sources.push(ThemeSource::YouTube { video_id });
+            // Different queries frequently return the same top hit; the
+            // priority list only needs one attempt per video.
+            if seen_ids.insert(video_id.clone()) {
+                sources.push(ThemeSource::YouTube { video_id });
+            }
+
+            // First query with a usable hit wins: results-page scrapes are
+            // the expensive part (~15-30 s each), and variant queries mostly
+            // re-surface the same video. The ladder is for misses.
+            if !sources.is_empty() {
+                break;
+            }
         }
 
         if sources.is_empty() {
@@ -233,11 +270,9 @@ mod tests {
                 "--dump-json",
                 "--skip-download",
                 "--flat-playlist",
-                "--default-search",
-                "ytsearch1",
                 "--cookies-from-browser",
                 "chrome",
-                "sunny theme song",
+                "https://www.youtube.com/results?search_query=sunny%20theme%20song",
             ]
         );
     }

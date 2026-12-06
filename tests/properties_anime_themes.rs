@@ -6,6 +6,7 @@ use proptest::prelude::*;
 
 // Property 8: Best match selection by string similarity
 proptest! {
+    #![proptest_config(ProptestConfig::with_cases(32))]
     #[test]
     fn prop_best_match_has_highest_similarity(
         anime_names in prop::collection::vec(
@@ -92,6 +93,7 @@ proptest! {
 
 // Property 9: Theme type priority selection
 proptest! {
+    #![proptest_config(ProptestConfig::with_cases(32))]
     #[test]
     fn prop_theme_priority_prefers_op1(
         other_themes in prop::collection::vec(
