@@ -60,13 +60,17 @@ pub async fn run_captured(
     args: &[String],
     timeout_secs: Option<u64>,
 ) -> Result<Output, RunError> {
-    // Spawn-and-own rather than awaiting `output()`: a cancelled output()
-    // future abandons the child, which keeps running (and holding pipes)
-    // to its natural end. `kill_on_drop` makes the timeout's cancellation
-    // actually terminate and reap the process.
+    // Spawn-and-own rather than `output()` so the timeout path can sweep the
+    // whole tree (kill_on_drop only takes the direct child; winget yt-dlp
+    // nests a bootloader + real process). NOTE: tokio's `wait_with_output`
+    // does NOT auto-pipe the way std's does — without explicit `piped()` the
+    // child inherits *our* stdout, dumping its JSON on the console and
+    // leaving the captured buffer empty (the 1.8.0 regression).
     let child = Command::new(bin)
         .args(args)
         .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
         .kill_on_drop(true)
         .spawn()
         .map_err(|source| RunError::Spawn {
